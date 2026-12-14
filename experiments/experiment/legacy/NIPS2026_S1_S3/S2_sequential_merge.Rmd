@@ -1,0 +1,875 @@
+---
+title: "S2: sequential merge (K = 4)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  n_reps: 10
+---
+
+Simulation setting from `NIPS2026/Simulation1/run_S2.R`. Everything in this file (sample sizes,
+trajectories, missingness, AFEM tuning, measurements, loop) is the setting;
+the algorithms come from `../src/`.
+
+Changes from the original script:
+
+- `source()` of the algorithm code now loads `src/` (fixed AFEM from
+  `weekly/2026July5/2_EM_algorithm.R`, baselines from `weekly/2026July5/2_baseline.R`).
+- The number of replications is the `n_reps` parameter instead of a command-line argument.
+- The AFEM fit is wrapped in `afem_standardize_output()` so `beta_hat_arr` keeps its old meaning.
+
+Results are written to `results_seq_merge_simple/` next to this file. Knit with
+`rmarkdown::render("S2_sequential_merge.Rmd", params = list(n_reps = 20))`.
+
+```{r}
+##############################################################################
+#  run_S2.R
+#
+#  Setting S2: Sequential Merge (K=4) x 3 missing mechanisms
+#  AFEM vs 8 baselines -- sequential, local PC
+#
+#  Nine measurements (self-contained):
+#    M1  RMSE          sqrt(mean((beta_hat - beta_true)^2)) over all (i,t,j)
+#    M2  Grp-Acc       classification accuracy of subject group labels
+#                      (Hungarian-aligned via trajectory permutation)
+#    M3  km-Acc(t)     per-time k-means on beta_hat[:,t,:], mean over t
+#    M4  hc-Acc(t)     per-time hclust  on beta_hat[:,t,:], mean over t
+#    M5a Mrg_thr_F1    gamma-pairwise threshold merge detection
+#    M5b Mrg_hc_F1     hclust on beta cut height merge detection
+#    M5c Mrg_gap_F1    gap-statistic on gamma merge detection
+#    M6  alpha_err     sqrt(mean((alpha_hat - alpha_true)^2))
+#    M7  cpu           elapsed wall-clock seconds per fit
+#
+#  MERGE GROUND TRUTH (S2):
+#  ------------------------
+#  True K_hat(t) < K holds for t >= MERGE_START = 0.20, since groups
+#  1 and 2 begin converging there. By t = 0.85 all four groups have
+#  collapsed to the shared baseline.
+#
+#  USAGE:  Rscript run_S2.R          # default N_REPS
+#          Rscript run_S2.R 20       # custom rep count
+##############################################################################
+
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+suppressPackageStartupMessages({
+  library(splines); library(flexmix); library(mclust); library(clue)
+})
+```
+
+## Parameters
+
+```{r}
+# ---- Parameters --------------------------------------------------------------
+N_REPS    <- params$n_reps   # was: Rscript run_S*.R <reps>
+
+N          <- 100L; M  <- 60L; K  <- 4L
+SIGMA      <- 1;    P_HET <- 3L; Q_HOM <- 0L
+TRUNC_PROP <- 0.35   # fraction controlling truncation window (matches inject_missing default)
+SEED_BASE  <- 42L
+OUT_DIR    <- "results_seq_merge_simple"
+dir.create(OUT_DIR, showWarnings = FALSE)
+
+MISS_MECHS <- c("random_entry", "random_exit", "random_drop")
+METHODS    <- c("AFEM","FlexMix","FlexTimewise",
+                "IndivCoef","RegionCoef","IndivFV","RegionFV",
+                "HetRegL1","KernelPilot")
+```
+
+## Trajectory (from plot_traj_truth.R)
+
+```{r}
+# ---- Trajectory (from plot_traj_truth.R) ------------------------------------
+.ct <- function(t, t_s, t_e)
+  ifelse(t <= t_s, 1.0, ifelse(t >= t_e, 0.0,
+                               0.5*(1 + cos(pi*(t-t_s)/(t_e-t_s)))))
+
+gamma_seq_merge <- function(t) {
+  base <- 3.5+0.60*sin(2*pi*t+0.4)+0.30*sin(6*pi*t+1.0)+0.15*sin(12*pi*t)
+  dev1 <- +2.80+0.90*sin(2*pi*t)    +0.45*sin(5*pi*t+0.2)+0.20*sin(9*pi*t +1.1)
+  dev2 <- +0.90+0.70*sin(2*pi*t+0.5)+0.35*sin(7*pi*t+0.8)+0.18*sin(11*pi*t+0.6)
+  dev3 <- -0.80+0.75*sin(2*pi*t+1.0)+0.40*sin(5*pi*t+1.5)+0.20*sin(10*pi*t+0.9)
+  dev4 <- -2.60+0.85*sin(2*pi*t+1.8)+0.42*sin(6*pi*t+0.3)+0.22*sin(8*pi*t +2.0)
+  tap12 <- .ct(t,0.20,0.42); tap34 <- .ct(t,0.42,0.65); tapa <- .ct(t,0.65,0.85)
+  rbind(k1 = base+dev1*tap12 +dev2*(1-tap12)*tapa,
+        k2 = base+dev2*tap12 +dev2*(1-tap12)*tapa,
+        k3 = base+dev3*tap34 +dev3*(1-tap34)*tapa,
+        k4 = base+dev4*tap34 +dev3*(1-tap34)*tapa)
+}
+
+MERGE_START <- 0.20   # true merge begins here
+```
+
+## Trajectory check plot
+
+```{r}
+# ---- Trajectory check plot ---------------------------------------------------
+{
+  t0   <- seq(0,1,length.out=500)
+  Gp   <- gamma_seq_merge(t0)
+  cols <- c("#1F77B4","#AEC7E8","#FF7F0E","#FFBB78")
+  png(file.path(OUT_DIR,"traj_truth.png"), width=900,height=500,res=130,bg="white")
+  op <- par(mar=c(4,4,3,1), mgp=c(2.4,0.6,0))
+  ylim <- c(min(Gp)-0.4, max(Gp)+0.6)
+  plot(NA, xlim=c(0,1), ylim=ylim, xlab="Time",
+       ylab=expression(gamma[k](t)),
+       main="Trajectory Truth - Sequential Merge (K=4)",
+       cex.main=1.0, las=1)
+  rect(0.20,ylim[1],0.42,ylim[2],col=adjustcolor("#1F77B4",0.09),border=NA)
+  rect(0.42,ylim[1],0.65,ylim[2],col=adjustcolor("#FF7F0E",0.09),border=NA)
+  rect(0.65,ylim[1],0.85,ylim[2],col=adjustcolor("grey",   0.07),border=NA)
+  grid(col="#cccccc",lty=1,lwd=0.5); box()
+  ay <- ylim[2]-0.04*diff(ylim)
+  text(0.31, ay,"k1+k2\nmerge",col="#1F77B4",cex=0.75,adj=c(0.5,1),font=2)
+  text(0.535,ay,"k3+k4\nmerge",col="#FF7F0E",cex=0.75,adj=c(0.5,1),font=2)
+  text(0.75, ay,"all\nconverge",col="#666666",cex=0.75,adj=c(0.5,1))
+  for (k in 1:4) lines(t0,Gp[k,],col=cols[k],lwd=2.2)
+  legend("bottomright",bty="n",cex=0.85,ncol=2,
+         legend=paste0("k",1:4),col=cols,lwd=2.2)
+  par(op); dev.off()
+  cat(sprintf("Trajectory plot -> %s/traj_truth.png\n\n", OUT_DIR))
+}
+```
+
+## AFEM config (K=4)
+
+```{r}
+# ---- AFEM config (K=4) -------------------------------------------------------
+CFG <- list(df_init=10L, lambda=1e-4, lambda_f=0.50, lambda_z=1e-4,
+            h=0.5, fuse_thr=0.50, min_duration=3L, rho=1.0,
+            max_admm=200L, tol_admm=1e-5, max_iter=80L, tol=1e-5, verbose=FALSE)
+```
+
+## inject_missing (verbatim from template)
+
+```{r}
+# ---- inject_missing (verbatim from template) --------------------------------
+inject_missing <- function(dat,
+                           miss_mech  = c("trunc_start","random_entry",
+                                          "random_drop", "random_exit",
+                                          "random_both"),
+                           trunc_prop = 0.25,
+                           miss_prop  = 0.20,
+                           seed       = NULL) {
+  miss_mech <- match.arg(miss_mech)
+  if (!is.null(seed)) set.seed(seed)
+
+  n <- nrow(dat$Y); m <- ncol(dat$Y)
+  has_Z <- !is.null(dat$Z)
+  n_trunc       <- max(1L, floor(trunc_prop * m))
+  exit_earliest <- max(1L, floor((1 - trunc_prop) * m))
+
+  for (i in seq_len(n)) {
+    mask_t <- switch(miss_mech,
+      trunc_start = seq_len(n_trunc),
+      random_entry = {
+        entry_i <- sample.int(n_trunc, size = 1L)
+        if (entry_i <= 1L) integer(0L) else seq_len(entry_i - 1L)
+      },
+      random_drop = which(runif(m) < miss_prop),
+      random_exit = {
+        exit_i <- sample.int(m - exit_earliest + 1L, size = 1L) + exit_earliest - 1L
+        if (exit_i >= m) integer(0L) else seq.int(exit_i + 1L, m)
+      },
+      random_both = {
+        entry_i <- sample.int(n_trunc, size = 1L)
+        exit_i  <- sample.int(m - exit_earliest + 1L, size = 1L) + exit_earliest - 1L
+        if (exit_i <= entry_i) exit_i <- min(entry_i + 1L, m)
+        left_mask  <- if (entry_i <= 1L) integer(0L) else seq_len(entry_i - 1L)
+        right_mask <- if (exit_i  >= m)  integer(0L) else seq.int(exit_i + 1L, m)
+        union(left_mask, right_mask)
+      }
+    )
+    if (length(mask_t) == 0L) next
+    dat$Y[i, mask_t]   <- NA_real_
+    dat$X[i, mask_t, ] <- NA_real_
+    if (has_Z) dat$Z[i, mask_t, ] <- NA_real_
+  }
+  dat
+}
+```
+
+## Data generator
+
+```{r}
+# ---- Data generator ----------------------------------------------------------
+simulate_one <- function(seed, mech) {
+  set.seed(seed)
+  t_seq <- seq(0, 1, length.out = M)
+  G     <- gamma_seq_merge(t_seq)
+  grps  <- sample(K, N, replace = TRUE)
+
+  X     <- array(rnorm(N*M*P_HET, mean = 1, sd = 1), dim = c(N, M, P_HET))
+  Z     <- array(rnorm(N*M*Q_HOM, mean = 0, sd = 1), dim = c(N, M, Q_HOM))
+
+  alpha <- outer(sin(2*pi*t_seq),
+                 seq_len(Q_HOM) * (-1)^seq_len(Q_HOM), "*")
+
+  Gamma_true <- array(NA_real_, dim = c(K, M, P_HET))
+  for (k in seq_len(K))
+    for (j in seq_len(P_HET))
+      Gamma_true[k,,j] <- (-1)^j * G[k,] + sqrt(j - 1)
+
+  beta_true <- array(NA_real_, dim = c(N, M, P_HET))
+  Y         <- matrix(NA_real_, N, M)
+  for (i in seq_len(N))
+    for (tt in seq_len(M)) {
+      beta_true[i,tt,] <- Gamma_true[grps[i], tt, ]
+      mu <- sum(X[i,tt,] * beta_true[i,tt,]) + sum(Z[i,tt,] * alpha[tt,])
+      Y[i, tt] <- mu + rnorm(1L, 0, SIGMA)
+    }
+
+  dat <- list(Y = Y, X = X, Z = Z, G = G,
+              true_groups = grps, alpha_true = alpha,
+              beta_true = beta_true, Gamma_true = Gamma_true,
+              t_seq = t_seq, N = N, TT = M, K = K,
+              true_merge = TRUE_MG_FUN(t_seq))
+
+  if (mech != "none")
+    dat <- inject_missing(dat, miss_mech = mech, trunc_prop = TRUNC_PROP)
+
+  dat
+}
+```
+
+## Method factory
+
+```{r}
+# ---- Method factory ----------------------------------------------------------
+make_methods <- function(d) list(
+  AFEM        = function() afem_standardize_output(adaptive_fusion_em(
+                  Y = d$Y, X = d$X, Z = d$Z, K = K,
+                  df_init = CFG$df_init, lambda = CFG$lambda,
+                  lambda_f = CFG$lambda_f, lambda_z = CFG$lambda_z,
+                  h = CFG$h, fuse_thr = CFG$fuse_thr,
+                  min_duration = CFG$min_duration,
+                  rho = CFG$rho, max_admm = CFG$max_admm, tol_admm = CFG$tol_admm,
+                  max_iter = CFG$max_iter, tol = CFG$tol, verbose = CFG$verbose)),
+  FlexMix     = function() fit_flexmix      (d$Y, d$X, d$Z, K = K, df = 6L, n_start = 3L),
+  FlexTimewise= function() fit_flex_timewise(d$Y, d$X, d$Z, K = K),
+  IndivCoef   = function() fit_indiv_spline (d$Y, d$X, d$Z, K = K, df = 6L),
+  RegionCoef  = function() fit_regional_spline   (d$Y, d$X, d$Z, K = K, df = 6L),
+  IndivFV     = function() fit_indiv_spline_fv   (d$Y, d$X, d$Z, K = K, df = 6L),
+  RegionFV    = function() fit_regional_spline_fv(d$Y, d$X, d$Z, K = K, df = 6L),
+  HetRegL1    = function() fit_het_reg_l1   (d$Y, d$X, d$Z, K = K,
+                  lambda_r = 1e-3, penalty = "MCP", gamma = 3.0,
+                  lambda_f = 0.1, rho = 1.0, max_admm = 100L),
+  KernelPilot = function() fit_kernel_pilot (d$Y, d$X, d$Z, K = K,
+                  h = 0.25, lambda_r = 1e-3)
+)
+```
+
+## MEASUREMENT FUNCTIONS  (self-contained, no metrics.R)
+
+```{r}
+.build_G_ref <- function(dat) {
+  if (!is.null(dat$Gamma_true)) {
+    Gt <- dat$Gamma_true
+    p  <- dim(Gt)[3]
+    G_ref <- matrix(NA_real_, K, M)
+    for (k in seq_len(K))
+      for (tt in seq_len(M))
+        G_ref[k, tt] <- if (p == 1L) Gt[k,tt,1L] else sqrt(sum(Gt[k,tt,]^2))
+    G_ref
+  } else dat$G
+}
+
+.traj_perm <- function(gamma_hat, G_ref) {
+  if (is.null(gamma_hat) || anyNA(gamma_hat)) return(seq_len(K))
+  cost <- matrix(NA_real_, K, K)
+  for (a in seq_len(K))
+    for (b in seq_len(K))
+      cost[a, b] <- sum((gamma_hat[a,] - G_ref[b,])^2, na.rm = TRUE)
+  as.integer(clue::solve_LSAP(cost, maximum = FALSE))
+}
+
+measure_RMSE <- function(fit, dat) {
+  bha <- fit$beta_hat_arr; bta <- dat$beta_true
+  if (is.null(bha) || is.null(bta)) return(NA_real_)
+  p <- min(dim(bha)[3], dim(bta)[3])
+  sqrt(mean((bha[,,seq_len(p),drop=FALSE] -
+             bta[,,seq_len(p),drop=FALSE])^2, na.rm = TRUE))
+}
+
+measure_grp_acc <- function(fit, perm, dat) {
+  sg  <- fit$subject_group; tru <- dat$true_groups
+  if (is.null(sg)) return(NA_real_)
+  sg <- as.integer(sg)
+  sg[is.na(sg) | sg < 1L | sg > K] <- 1L
+  mean(perm[sg] == tru, na.rm = TRUE)
+}
+
+.cluster_acc_t <- function(X_t, tru, K_eff, method) {
+  ok <- which(rowSums(is.na(X_t)) == 0L)
+  if (length(ok) < K_eff * 2L) return(NA_real_)
+  Xok <- X_t[ok,,drop = FALSE]; tok <- tru[ok]
+  # When K_eff == 1 all subjects share the same effective group at this time;
+  # any partition is trivially "correct" after relabelling -> accuracy = 1.
+  if (K_eff < 2L) return(1.0)
+  lbl <- if (method == "km") {
+    km <- tryCatch(kmeans(Xok, centers = K_eff, nstart = 10L, iter.max = 100L),
+                   error = function(e) NULL)
+    if (is.null(km)) return(NA_real_)
+    as.integer(km$cluster)
+  } else {
+    if (nrow(Xok) <= K_eff) return(NA_real_)
+    hc <- tryCatch(hclust(dist(Xok), method = "complete"), error = function(e) NULL)
+    if (is.null(hc)) return(NA_real_)
+    as.integer(cutree(hc, k = K_eff))
+  }
+  cost <- matrix(0L, K_eff, K_eff)
+  for (i in seq_along(tok)) {
+    a <- lbl[i]; b <- tok[i]
+    if (!is.na(a) && !is.na(b) && a >= 1L && a <= K_eff && b >= 1L && b <= K_eff)
+      cost[a, b] <- cost[a, b] + 1L
+  }
+  perm_t <- as.integer(clue::solve_LSAP(cost, maximum = TRUE))
+  mean(perm_t[lbl] == tok, na.rm = TRUE)
+}
+
+# Effective target at time t:
+#   - Take gamma_k(t) for k = 1..K (the scalar trajectory dat$G[,t]).
+#   - Round into tolerance-equivalence classes (tol = 5% of range(dat$G)).
+#   - Each subject's effective label is the class index of their static
+#     group's trajectory value at time t.
+#   - K_eff(t) = number of distinct classes at time t.
+.effective_target_at_t <- function(G_true_t, true_groups, tol) {
+  K_ <- length(G_true_t)
+  level_rep <- numeric(0L)      # representative values already seen
+  level_idx <- integer(K_)      # each row's class index
+  for (k in seq_len(K_)) {
+    v <- G_true_t[k]
+    if (length(level_rep) == 0L) {
+      level_rep <- v; level_idx[k] <- 1L
+    } else {
+      d <- abs(level_rep - v)
+      j <- which.min(d)
+      if (d[j] < tol) {
+        level_idx[k] <- j
+      } else {
+        level_rep  <- c(level_rep, v)
+        level_idx[k] <- length(level_rep)
+      }
+    }
+  }
+  list(tok_effective = level_idx[true_groups],
+       K_eff = length(level_rep))
+}
+
+
+# Length-M vector of true effective K per time point, computed from dat$G
+# using the same tolerance-equivalence rule as .effective_target_at_t.
+# Tolerance: 5% of the global trajectory range.
+.effective_K_trajectory <- function(dat) {
+  if (is.null(dat$G)) return(rep(K, M))
+  tol <- 0.05 * diff(range(dat$G, na.rm = TRUE))
+  vapply(seq_len(M), function(tt) {
+    G_t <- dat$G[, tt]
+    level_rep <- numeric(0L)
+    for (k in seq_len(K)) {
+      v <- G_t[k]
+      if (length(level_rep) == 0L) {
+        level_rep <- v
+      } else {
+        if (min(abs(level_rep - v)) >= tol)
+          level_rep <- c(level_rep, v)
+      }
+    }
+    length(level_rep)
+  }, integer(1))
+}
+
+measure_beta_classif <- function(fit, dat, method = "km") {
+  bha <- fit$beta_hat_arr; tru <- dat$true_groups
+  if (is.null(bha) || is.null(dat$G)) return(NA_real_)
+  tol <- 0.05 * diff(range(dat$G, na.rm = TRUE))
+  accs <- vapply(seq_len(M), function(tt) {
+    eff <- .effective_target_at_t(dat$G[, tt], tru, tol)
+    .cluster_acc_t(matrix(bha[, tt, ], nrow = N),
+                   eff$tok_effective, eff$K_eff, method)
+  }, numeric(1))
+  mean(accs, na.rm = TRUE)
+}
+
+.merge_scores <- function(true_mg, est_mg) {
+  if (is.null(est_mg) || length(est_mg) != length(true_mg))
+    return(list(F1 = NA_real_, TP = NA, FP = NA, FN = NA, TN = NA))
+  tp <- sum( true_mg &  est_mg, na.rm = TRUE)
+  fp <- sum(!true_mg &  est_mg, na.rm = TRUE)
+  fn <- sum( true_mg & !est_mg, na.rm = TRUE)
+  tn <- sum(!true_mg & !est_mg, na.rm = TRUE)
+  d  <- 2*tp + fp + fn
+  list(F1 = if (d == 0L) NA_real_ else 2*tp / d,
+       TP = tp, FP = fp, FN = fn, TN = tn)
+}
+
+measure_merge_gamma_thr <- function(fit, dat, q_thr = 0.10) {
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  gh <- fit$gamma_hat
+  if (is.null(gh) || anyNA(gh))
+    return(c(.merge_scores(true_mg, NULL),
+             list(L1 = NA_real_, L2 = NA_real_,
+                  K_hat_vec = rep(NA_integer_, M))))
+
+  burn  <- seq_len(max(1L, round(0.20 * M)))
+  pairs <- combn(K, 2, simplify = FALSE)
+
+  # M x n_pair matrix of pairwise gamma distances at each time
+  pdist <- do.call(cbind, lapply(pairs, function(p) {
+    d <- gh[p[1], , drop = FALSE] - gh[p[2], , drop = FALSE]
+    sqrt(colSums(d^2))
+  }))
+  if (!is.matrix(pdist)) pdist <- matrix(pdist, ncol = 1)
+
+  # per-pair threshold = q * median of burn-in distances
+  thrs <- apply(pdist[burn, , drop = FALSE], 2,
+                function(d) q_thr * median(d, na.rm = TRUE))
+
+  # below-threshold mask: M x n_pair boolean. Per row = which pairs are merged.
+  below <- t(t(pdist) < thrs)        # broadcasts thrs along columns
+  if (!is.matrix(below)) below <- matrix(below, ncol = ncol(pdist))
+
+  est_mg <- tryCatch(
+    apply(below, 1, any, na.rm = TRUE),
+    error = function(e) NULL)
+
+  # K_hat(t) via transitive closure of below-threshold pairs
+  # Each k starts as its own component; for each merged pair (a, b),
+  # union their components. Final K_hat = number of distinct components.
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    parent <- seq_len(K)
+    find_root <- function(x) {
+      while (parent[x] != x) x <- parent[x]
+      x
+    }
+    union_pair <- function(a, b) {
+      ra <- find_root(a); rb <- find_root(b)
+      if (ra != rb) parent[rb] <<- ra
+    }
+    pair_below <- below[tt, ]
+    pair_below[is.na(pair_below)] <- FALSE
+    if (any(pair_below)) {
+      for (pi in which(pair_below)) {
+        p <- pairs[[pi]]
+        union_pair(p[1], p[2])
+      }
+    }
+    roots <- vapply(seq_len(K), find_root, integer(1))
+    length(unique(roots))
+  }, integer(1)), error = function(e) rep(NA_integer_, M))
+
+  scores <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+measure_merge_hc_beta <- function(fit, dat) {
+  # Silhouette-based K_hat(t) from hierarchical clustering on beta_hat[:, t, :].
+  # At each t: fit complete-linkage hclust on the N x p beta matrix, cut into
+  # k = 2..K clusters, compute mean silhouette width, pick K_hat = argmax.
+  # k = 1 has undefined silhouette -> fallback when no k >= 2 attains
+  # a positive mean silhouette width.
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  bha <- fit$beta_hat_arr
+  if (is.null(bha))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  .silhouette_width <- function(D, lbl) {
+    Dm <- as.matrix(D)
+    n  <- nrow(Dm)
+    clusters <- unique(lbl)
+    if (length(clusters) < 2L) return(-Inf)
+    s <- numeric(n)
+    for (i in seq_len(n)) {
+      own    <- lbl[i]
+      in_own <- which(lbl == own & seq_len(n) != i)
+      a <- if (length(in_own) == 0L) 0 else mean(Dm[i, in_own])
+      other <- setdiff(clusters, own)
+      b_vals <- vapply(other, function(c_) mean(Dm[i, lbl == c_]), numeric(1))
+      b <- if (length(b_vals) == 0L) Inf else min(b_vals)
+      s[i] <- if (max(a, b) <= 0) 0 else (b - a) / max(a, b)
+    }
+    mean(s, na.rm = TRUE)
+  }
+
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    X_t <- matrix(bha[, tt, ], nrow = N)
+    ok  <- which(rowSums(is.na(X_t)) == 0L)
+    if (length(ok) < K + 1L) return(NA_integer_)
+    Xok <- X_t[ok, , drop = FALSE]
+    D   <- dist(Xok)
+    hc  <- tryCatch(hclust(D, method = "complete"), error = function(e) NULL)
+    if (is.null(hc)) return(NA_integer_)
+    widths <- vapply(2L:K, function(k) {
+      lbl <- as.integer(cutree(hc, k = k))
+      .silhouette_width(D, lbl)
+    }, numeric(1))
+    best_w <- max(widths, na.rm = TRUE)
+    K_hat  <- if (!is.finite(best_w) || best_w <= 0) 1L
+              else (2L:K)[which.max(widths)]
+    as.integer(K_hat)
+  }, integer(1)), error = function(e) NULL)
+
+  if (is.null(K_hat_vec))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  est_mg  <- K_hat_vec < K
+  scores  <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+measure_merge_gap_beta <- function(fit, dat, B_ref = 20L) {
+  # Classic Tibshirani-Walther-Hastie gap statistic on the N x p beta cloud
+  # at each time t to pick K_hat(t) in {1, ..., K}.
+  #
+  #   W_k    = kmeans tot.withinss
+  #   W_k*_b = same quantity on a uniform reference sample drawn from the
+  #             axis-aligned bounding box of the data (one box per dimension)
+  #   Gap(k) = mean_b log(W_k*_b) - log(W_k)
+  #   s_k    = sd_b(log W_k*_b) * sqrt(1 + 1 / B_ref)
+  #   K_hat  = smallest k such that Gap(k) >= Gap(k+1) - s_{k+1}   (Tibshirani)
+  #
+  # Merge detected when K_hat(t) < K.
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  bha <- fit$beta_hat_arr
+  if (is.null(bha))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  .gap_select <- function(X, K_max, B_ref) {
+    n <- nrow(X); p <- ncol(X)
+    mins <- apply(X, 2, min); maxs <- apply(X, 2, max)
+    rngs <- maxs - mins
+    if (any(!is.finite(rngs)) || max(rngs) < 1e-12) return(1L)
+
+    W <- function(Xm, k) {
+      if (k <= 1L) {
+        cen <- colMeans(Xm)
+        return(sum((Xm - matrix(cen, nrow(Xm), p, byrow = TRUE))^2))
+      }
+      km <- tryCatch(kmeans(Xm, centers = k, nstart = 10L, iter.max = 100L),
+                     error = function(e) NULL)
+      if (is.null(km)) return(NA_real_)
+      km$tot.withinss
+    }
+
+    W_data <- vapply(seq_len(K_max), function(k) W(X, k), numeric(1))
+
+    logW_ref <- matrix(NA_real_, nrow = B_ref, ncol = K_max)
+    for (b in seq_len(B_ref)) {
+      Xref <- sapply(seq_len(p), function(j) runif(n, mins[j], maxs[j]))
+      if (!is.matrix(Xref)) Xref <- matrix(Xref, ncol = p)
+      for (k in seq_len(K_max)) {
+        w <- W(Xref, k)
+        logW_ref[b, k] <- if (is.finite(w) && w > 0) log(w) else NA_real_
+      }
+    }
+
+    gap_k <- colMeans(logW_ref, na.rm = TRUE) -
+             ifelse(W_data > 0, log(W_data), NA_real_)
+    sd_k  <- apply(logW_ref, 2, sd, na.rm = TRUE)
+    s_k   <- sd_k * sqrt(1 + 1 / B_ref)
+
+    K_hat <- K_max
+    for (k in seq_len(K_max - 1L)) {
+      if (is.finite(gap_k[k]) && is.finite(gap_k[k + 1L]) &&
+          gap_k[k] >= gap_k[k + 1L] - s_k[k + 1L]) {
+        K_hat <- k; break
+      }
+    }
+    as.integer(K_hat)
+  }
+
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    X_t <- matrix(bha[, tt, ], nrow = N)
+    ok  <- which(rowSums(is.na(X_t)) == 0L)
+    if (length(ok) < K + 1L) return(NA_integer_)
+    Xok <- X_t[ok, , drop = FALSE]
+    .gap_select(Xok, K_max = K, B_ref = B_ref)
+  }, integer(1)), error = function(e) NULL)
+
+  if (is.null(K_hat_vec))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  est_mg <- K_hat_vec < K
+  scores <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+
+# Backward-compatible alias
+measure_merge_gap_gamma <- measure_merge_gap_beta
+
+measure_alpha_err <- function(fit, dat) {
+  if (is.null(fit$alpha) || is.null(dat$alpha_true)) return(NA_real_)
+  sqrt(mean((fit$alpha - dat$alpha_true)^2, na.rm = TRUE))
+}
+```
+
+## K_hat(t) accumulator for time-course CSV + AFEM plots
+
+```{r}
+# --- K_hat(t) accumulator for time-course CSV + AFEM plots ------------------
+# Structure: KHAT_STORE[[mech]] is a list-of-rows. Each row is a
+# data.frame with columns rep/miss/method/detector/t_idx/t_seq/K_true/K_hat.
+KHAT_STORE <- list()
+
+# Helper to append a (method, detector, K_hat_vec, rep, mech) set of rows
+.stash_khat <- function(mech, rep, method, detector, t_seq, K_true, K_hat_vec) {
+  if (is.null(K_hat_vec) || length(K_hat_vec) == 0L) return(invisible())
+  df <- data.frame(
+    rep = rep, miss = mech, method = method, detector = detector,
+    t_idx = seq_along(t_seq), t_seq = t_seq,
+    K_true = K_true, K_hat = K_hat_vec,
+    stringsAsFactors = FALSE)
+  KHAT_STORE[[mech]] <<- c(KHAT_STORE[[mech]], list(df))
+}
+```
+
+## SINGLE REPLICATION
+
+```{r}
+one_rep <- function(r, mech) {
+  dat   <- simulate_one(SEED_BASE + r, mech)
+  fns   <- make_methods(dat)
+  G_ref <- .build_G_ref(dat)
+
+  rows <- vector("list", length(METHODS))
+
+  for (mi in seq_along(METHODS)) {
+    meth <- METHODS[mi]
+    cat(sprintf("    %-13s", meth))
+
+    t0  <- proc.time()["elapsed"]
+    fit <- tryCatch(fns[[meth]](),
+                    error = function(e) list(error = conditionMessage(e)))
+    cpu <- proc.time()["elapsed"] - t0
+
+    na_row <- data.frame(
+      rep = r, miss = mech, method = meth,
+      RMSE = NA, Grp_Acc = NA, km_Acc = NA, hc_Acc = NA,
+      Mrg_thr_F1 = NA, Mrg_thr_TP = NA, Mrg_thr_FP = NA, Mrg_thr_FN = NA, Mrg_thr_TN = NA, Mrg_thr_L1 = NA, Mrg_thr_L2 = NA,
+      Mrg_hc_F1  = NA, Mrg_hc_TP  = NA, Mrg_hc_FP  = NA, Mrg_hc_FN  = NA, Mrg_hc_TN  = NA, Mrg_hc_L1  = NA, Mrg_hc_L2  = NA,
+      Mrg_gap_F1 = NA, Mrg_gap_TP = NA, Mrg_gap_FP = NA, Mrg_gap_FN = NA, Mrg_gap_TN = NA, Mrg_gap_L1 = NA, Mrg_gap_L2 = NA,
+      alpha_err = NA, cpu = cpu,
+      stringsAsFactors = FALSE)
+
+    if (!is.null(fit$error)) {
+      cat(sprintf(" ERROR: %s\n", fit$error))
+      rows[[mi]] <- na_row
+      # still stash NA trajectories so plots stay rectangular
+      .stash_khat(mech, r, meth, "thr", dat$t_seq, .effective_K_trajectory(dat),
+                  rep(NA_integer_, M))
+      .stash_khat(mech, r, meth, "hc",  dat$t_seq, .effective_K_trajectory(dat),
+                  rep(NA_integer_, M))
+      .stash_khat(mech, r, meth, "gap", dat$t_seq, .effective_K_trajectory(dat),
+                  rep(NA_integer_, M))
+      next
+    }
+
+    perm <- .traj_perm(fit$gamma_hat, G_ref)
+
+    m1  <- tryCatch(measure_RMSE(fit, dat),              error = function(e) NA_real_)
+    m2  <- tryCatch(measure_grp_acc(fit, perm, dat),      error = function(e) NA_real_)
+    m3  <- tryCatch(measure_beta_classif(fit, dat, "km"), error = function(e) NA_real_)
+    m4  <- tryCatch(measure_beta_classif(fit, dat, "hc"), error = function(e) NA_real_)
+    s5a <- tryCatch(measure_merge_gamma_thr(fit, dat),    error = function(e) list(F1=NA_real_,TP=NA,FP=NA,FN=NA,TN=NA,L1=NA_real_,L2=NA_real_,K_hat_vec=rep(NA_integer_,M)))
+    s5b <- tryCatch(measure_merge_hc_beta(fit, dat),      error = function(e) list(F1=NA_real_,TP=NA,FP=NA,FN=NA,TN=NA,L1=NA_real_,L2=NA_real_,K_hat_vec=rep(NA_integer_,M)))
+    s5c <- tryCatch(measure_merge_gap_gamma(fit, dat),    error = function(e) list(F1=NA_real_,TP=NA,FP=NA,FN=NA,TN=NA,L1=NA_real_,L2=NA_real_,K_hat_vec=rep(NA_integer_,M)))
+    ma  <- tryCatch(measure_alpha_err(fit, dat),          error = function(e) NA_real_)
+
+    # Stash per-t K_hat vectors for plotting / time-course CSV
+    K_true_vec <- .effective_K_trajectory(dat)
+    .stash_khat(mech, r, meth, "thr", dat$t_seq, K_true_vec,
+                if (is.null(s5a$K_hat_vec)) rep(NA_integer_, M) else s5a$K_hat_vec)
+    .stash_khat(mech, r, meth, "hc",  dat$t_seq, K_true_vec,
+                if (is.null(s5b$K_hat_vec)) rep(NA_integer_, M) else s5b$K_hat_vec)
+    .stash_khat(mech, r, meth, "gap", dat$t_seq, K_true_vec,
+                if (is.null(s5c$K_hat_vec)) rep(NA_integer_, M) else s5c$K_hat_vec)
+
+    cat(sprintf(
+      " RMSE=%5.3f  Grp=%5.3f  km=%5.3f  hc=%5.3f  F1[thr=%5.3f|hc=%5.3f|gap=%5.3f]  L1[thr=%4.2f|hc=%4.2f|gap=%4.2f]  (%.1fs)\n",
+      ifelse(is.na(m1),NaN,m1),   ifelse(is.na(m2),NaN,m2),
+      ifelse(is.na(m3),NaN,m3),   ifelse(is.na(m4),NaN,m4),
+      ifelse(is.null(s5a$F1)||is.na(s5a$F1),NaN,s5a$F1),
+      ifelse(is.null(s5b$F1)||is.na(s5b$F1),NaN,s5b$F1),
+      ifelse(is.null(s5c$F1)||is.na(s5c$F1),NaN,s5c$F1),
+      ifelse(is.null(s5a$L1)||is.na(s5a$L1),NaN,s5a$L1),
+      ifelse(is.null(s5b$L1)||is.na(s5b$L1),NaN,s5b$L1),
+      ifelse(is.null(s5c$L1)||is.na(s5c$L1),NaN,s5c$L1),
+      cpu))
+
+    rows[[mi]] <- data.frame(
+      rep = r, miss = mech, method = meth,
+      RMSE = m1, Grp_Acc = m2, km_Acc = m3, hc_Acc = m4,
+      Mrg_thr_F1 = s5a$F1, Mrg_thr_TP = s5a$TP, Mrg_thr_FP = s5a$FP,
+      Mrg_thr_FN = s5a$FN, Mrg_thr_TN = s5a$TN,
+      Mrg_thr_L1 = s5a$L1, Mrg_thr_L2 = s5a$L2,
+      Mrg_hc_F1  = s5b$F1, Mrg_hc_TP  = s5b$TP, Mrg_hc_FP  = s5b$FP,
+      Mrg_hc_FN  = s5b$FN, Mrg_hc_TN  = s5b$TN,
+      Mrg_hc_L1  = s5b$L1, Mrg_hc_L2  = s5b$L2,
+      Mrg_gap_F1 = s5c$F1, Mrg_gap_TP = s5c$TP, Mrg_gap_FP = s5c$FP,
+      Mrg_gap_FN = s5c$FN, Mrg_gap_TN = s5c$TN,
+      Mrg_gap_L1 = s5c$L1, Mrg_gap_L2 = s5c$L2,
+      alpha_err = ma, cpu = cpu,
+      stringsAsFactors = FALSE)
+  }
+
+  do.call(rbind, rows)
+}
+```
+
+## MAIN LOOP
+
+```{r}
+MCOLS <- c("RMSE","Grp_Acc","km_Acc","hc_Acc",
+           "Mrg_thr_F1","Mrg_thr_TP","Mrg_thr_FP","Mrg_thr_FN","Mrg_thr_TN","Mrg_thr_L1","Mrg_thr_L2",
+           "Mrg_hc_F1", "Mrg_hc_TP", "Mrg_hc_FP", "Mrg_hc_FN", "Mrg_hc_TN", "Mrg_hc_L1", "Mrg_hc_L2",
+           "Mrg_gap_F1","Mrg_gap_TP","Mrg_gap_FP","Mrg_gap_FN","Mrg_gap_TN","Mrg_gap_L1","Mrg_gap_L2",
+           "alpha_err","cpu")
+
+cat(sprintf("%s\nS2 Seq Merge (K=4) | N=%d M=%d sigma=%g reps=%d\n%s\n\n",
+            strrep("=",65), N, M, SIGMA, N_REPS, strrep("=",65)))
+
+all_raw <- list()
+
+for (mech in MISS_MECHS) {
+  cat(sprintf("\n%s\n  miss = %s\n%s\n",
+              strrep("-",65), mech, strrep("-",65)))
+
+  rows <- lapply(seq_len(N_REPS), function(r) {
+    cat(sprintf("\n  rep %d/%d\n", r, N_REPS))
+    one_rep(r, mech)
+  })
+  raw <- do.call(rbind, rows)
+  all_raw[[mech]] <- raw
+
+  write.csv(raw, file.path(OUT_DIR, sprintf("raw_%s.csv", mech)), row.names = FALSE)
+
+  summ <- do.call(rbind, lapply(METHODS, function(mth) {
+    s   <- raw[raw$method == mth, MCOLS]
+    row <- data.frame(miss = mech, method = mth,
+                      n_rep = sum(!is.na(s$RMSE)),
+                      stringsAsFactors = FALSE)
+    for (col in MCOLS) {
+      v <- s[[col]]
+      row[[paste0(col, "_mean")]] <- round(mean(v, na.rm = TRUE), 4)
+      row[[paste0(col, "_sd")]]   <- round(sd(v,   na.rm = TRUE), 4)
+    }
+    row
+  }))
+  write.csv(summ, file.path(OUT_DIR, sprintf("summary_%s.csv", mech)), row.names = FALSE)
+
+
+  # Write K_hat(t) trajectory CSV for this mechanism
+  if (length(KHAT_STORE[[mech]]) > 0L) {
+    khat_df <- do.call(rbind, KHAT_STORE[[mech]])
+    write.csv(khat_df, file.path(OUT_DIR, sprintf("khat_vec_%s.csv", mech)),
+              row.names = FALSE)
+  }
+
+  cat(sprintf(
+    "\n  %-15s %7s %7s %7s %7s  |%7s %7s %7s  |%6s %6s %6s |%7s\n",
+    "Method","RMSE","Grp_Acc","km_Acc","hc_Acc",
+    "F1_thr","F1_hc","F1_gap","L1_thr","L1_hc","L1_gap","CPU(s)"))
+  cat("  ", strrep("-",97), "\n", sep = "")
+  for (mth in METHODS) {
+    mk <- if (mth == "AFEM") ">>" else "  "
+    r_ <- summ[summ$method == mth, ]
+    cat(sprintf("  %s%-13s %7.4f %7.4f %7.4f %7.4f  |%7.4f %7.4f %7.4f  |%6.2f %6.2f %6.2f |%7.1f\n",
+                mk, mth,
+                r_$RMSE_mean,   r_$Grp_Acc_mean,
+                r_$km_Acc_mean, r_$hc_Acc_mean,
+                r_$Mrg_thr_F1_mean, r_$Mrg_hc_F1_mean,
+                r_$Mrg_gap_F1_mean,
+                r_$Mrg_thr_L1_mean,
+                r_$Mrg_hc_L1_mean,  r_$Mrg_gap_L1_mean,
+                r_$cpu_mean))
+  }
+}
+
+combined <- do.call(rbind, all_raw)
+write.csv(combined, file.path(OUT_DIR, "raw_ALL.csv"), row.names = FALSE)
+
+cat(sprintf(
+  "\n%s\nDONE -- outputs in %s/\n  raw_ALL.csv + raw_<miss>.csv + summary_<miss>.csv\n%s\n",
+  strrep("=",65), OUT_DIR, strrep("=",65)))
+```
+
+## AFEM K_hat(t) vs true K_eff(t) plot (2 rows [hc/gap] x n_mech cols)
+
+```{r}
+tryCatch({
+  all_khat <- do.call(rbind, lapply(MISS_MECHS, function(m) {
+    csv_path <- file.path(OUT_DIR, sprintf("khat_vec_%s.csv", m))
+    if (file.exists(csv_path)) read.csv(csv_path, stringsAsFactors = FALSE)
+    else NULL
+  }))
+  if (!is.null(all_khat) && nrow(all_khat) > 0L) {
+    afem <- all_khat[all_khat$method == "AFEM", , drop = FALSE]
+    detectors <- c("thr", "hc", "gap")
+    png(file.path(OUT_DIR, "afem_khat_trajectory.png"),
+        width = 300 * length(MISS_MECHS) + 80,
+        height = 240 * length(detectors) + 80,
+        res = 130, bg = "white")
+    op <- par(mfrow = c(length(detectors), length(MISS_MECHS)),
+              mar = c(3.5, 3.5, 2.4, 1), mgp = c(2.2, 0.6, 0))
+    for (det in detectors) {
+      for (mech in MISS_MECHS) {
+        sub <- afem[afem$detector == det & afem$miss == mech, , drop = FALSE]
+        if (nrow(sub) == 0L) {
+          plot.new(); title(main = sprintf("AFEM %s / %s  (no data)", det, mech),
+                            cex.main = 0.9)
+          next
+        }
+        # aggregate over reps at each t_idx
+        ag <- aggregate(K_hat ~ t_idx + t_seq + K_true, data = sub,
+                        FUN = function(v) c(mean = mean(v, na.rm = TRUE),
+                                            lo   = min(v,  na.rm = TRUE),
+                                            hi   = max(v,  na.rm = TRUE)))
+        ag <- ag[order(ag$t_idx), ]
+        K_hat_mean <- ag$K_hat[, "mean"]
+        K_hat_lo   <- ag$K_hat[, "lo"]
+        K_hat_hi   <- ag$K_hat[, "hi"]
+        ylim <- c(0.5, max(c(K, max(ag$K_true, na.rm = TRUE),
+                             max(K_hat_hi,  na.rm = TRUE)), na.rm = TRUE) + 0.5)
+        plot(NA, xlim = range(ag$t_seq), ylim = ylim,
+             xlab = "t", ylab = expression(hat(K)(t)),
+             main = sprintf("AFEM | %s | %s", det, mech),
+             cex.main = 0.9, las = 1)
+        grid(col = "#dddddd", lty = 1, lwd = 0.5)
+        # band: per-rep min-max
+        polygon(c(ag$t_seq, rev(ag$t_seq)),
+                c(K_hat_lo, rev(K_hat_hi)),
+                col = adjustcolor("#1F77B4", 0.15), border = NA)
+        # mean line
+        lines(ag$t_seq, K_hat_mean, col = "#1F77B4", lwd = 2.0)
+        # truth
+        lines(ag$t_seq, ag$K_true, col = "#000000", lwd = 2.0, lty = 2)
+        legend("topright", bty = "n", cex = 0.75,
+               legend = c("AFEM mean", "AFEM rep min-max", "true K_eff(t)"),
+               col = c("#1F77B4", adjustcolor("#1F77B4", 0.4), "#000000"),
+               lwd = c(2.0, 6.0, 2.0), lty = c(1, 1, 2))
+      }
+    }
+    par(op); dev.off()
+    cat(sprintf("Saved: %s/afem_khat_trajectory.png\n", OUT_DIR))
+  }
+}, error = function(e) message("K_hat plot failed: ", conditionMessage(e)))
+```

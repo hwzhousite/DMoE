@@ -1,0 +1,1097 @@
+---
+title: "Case grids: metrics"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+`compute_metrics(fit, dat, is_afem)` and helpers used by the case1/case2
+grid sweeps. Source: `NIPS2026/Simulation2/metrics.R` (verbatim).
+
+```{r}
+##############################################################################
+#  metrics.R   --   Metric helpers for AFEM grid-sweep evaluation
+#
+#  Sourced by run_case1.R and run_case2.R.
+#
+#  EXPORTS
+#    compute_metrics(fit, dat, is_afem)   master scalar+vector metric function
+#
+#  Internal helpers (prefixed with .) are kept private but available within
+#  the file scope after sourcing.
+#
+#  Conventions
+#    fit         : output of a fitting method; expected fields
+#                  - gamma_hat     K x m
+#                  - subject_group length-n integer
+#                  - group_matrix  n x m integer (optional)
+#                  - alpha         m x r       (optional)
+#                  - merge_info$merge_mat K x K x m logical (AFEM only)
+#                  - time_sec      scalar      (optional)
+#    dat         : data list with fields
+#                  - Y             n x m
+#                  - G             K x m  (true group trajectories)
+#                  - true_groups   length-n integer
+#                  - alpha_true    m x r
+#                  - K, t_seq
+##############################################################################
+```
+
+## 4.  METRIC HELPERS
+
+```{r}
+# Alpha RMSE: Frobenius RMSE between estimated and true alpha (m x r matrices)
+# Returns NA when either is NULL (Z absent) or shapes differ.
+.alpha_rmse <- function(alpha_hat, alpha_true) {
+  if (is.null(alpha_hat) || is.null(alpha_true)) return(NA_real_)
+  if (!identical(dim(alpha_hat), dim(alpha_true))) return(NA_real_)
+  sqrt(mean((alpha_hat - alpha_true)^2))
+}
+
+# Hungarian trajectory alignment: returns list(G_al, perm)
+.align_G <- function(G_hat, G_true, K) {
+  cost <- matrix(NA_real_, K, K)
+  for (a in seq_len(K)) for (b in seq_len(K))
+    cost[a, b] <- sum((G_hat[a,] - G_true[b,])^2)
+  perm <- as.integer(clue::solve_LSAP(cost, maximum = FALSE))
+  list(G_al = G_hat[perm, , drop = FALSE], perm = perm)
+}
+
+# Hungarian label alignment: returns pi such that pi[pred] -> aligned true
+.perm_labels <- function(pred, true, K) {
+  cost <- matrix(0L, K, K)
+  for (a in seq_len(K)) for (b in seq_len(K))
+    cost[a, b] <- sum(pred == a & true == b)
+  as.integer(clue::solve_LSAP(cost, maximum = TRUE))
+}
+
+.T1 <- function(G_al, G)      mean((G_al - G)^2)
+.T2 <- function(G_al, G, K)   mean(vapply(seq_len(K),
+                                          function(k) max(abs(G_al[k,]-G[k,])), numeric(1)))
+.C1 <- function(true, pred)   mclust::adjustedRandIndex(true, pred)
+.C2 <- function(pred, true, K){ pi <- .perm_labels(pred,true,K); mean(pi[pred]==true) }
+.C3 <- function(true, pred) {
+  H   <- function(x){ p<-table(x)/length(x); p<-p[p>0]; -sum(p*log(p)) }
+  Hxy <- function(x,y){ p<-table(x,y)/length(x); p<-p[p>0]; -sum(p*log(p)) }
+  d   <- H(true)+H(pred); if(d<1e-12) 1.0 else 2*(H(true)+H(pred)-Hxy(true,pred))/d
+}
+.C4 <- function(pred, true, K) {
+  pi <- .perm_labels(pred, true, K); pred <- pi[pred]
+  mean(vapply(seq_len(K), function(k) {
+    tp<-sum(pred==k&true==k); fp<-sum(pred==k&true!=k); fn<-sum(pred!=k&true==k)
+    if (2*tp+fp+fn==0) NA_real_ else 2*tp/(2*tp+fp+fn) }, numeric(1)), na.rm=TRUE)
+}
+```
+
+## Per-time-point scalar classifiers (used inside .per_t_classif)
+
+```{r}
+# ---- Per-time-point scalar classifiers (used inside .per_t_classif) ----
+
+# Accuracy after optimal label permutation
+.acc_t <- function(pred, true, K) {
+  if (length(pred) == 0 || all(is.na(pred))) return(NA_real_)
+  pi <- .perm_labels(pred, true, K)
+  mean(pi[pred] == true, na.rm = TRUE)
+}
+
+# ARI (mclust handles degenerate cases)
+.ari_t <- function(pred, true) {
+  if (length(pred) < 2 || length(unique(pred)) < 2) return(NA_real_)
+  mclust::adjustedRandIndex(true, pred)
+}
+
+# Macro-F1 after optimal label permutation
+.f1_t <- function(pred, true, K) {
+  if (length(pred) == 0 || all(is.na(pred))) return(NA_real_)
+  pi <- .perm_labels(pred, true, K); pred <- pi[pred]
+  f1s <- vapply(seq_len(K), function(k) {
+    tp <- sum(pred==k & true==k)
+    fp <- sum(pred==k & true!=k)
+    fn <- sum(pred!=k & true==k)
+    if (2*tp+fp+fn == 0) NA_real_ else 2*tp/(2*tp+fp+fn)
+  }, numeric(1))
+  mean(f1s, na.rm = TRUE)
+}
+
+#' Per-time-point classification metrics.
+#'
+#' At each time t, extracts the estimated group labels for all subjects
+#' from group_matrix[,t], aligns them to true_groups via Hungarian matching,
+#' and computes Accuracy, ARI, and macro-F1.
+#'
+#' The alignment at each t is done INDEPENDENTLY -- the label permutation is
+#' re-solved at every t, so the metric is immune to label-switching across time.
+#' For methods with time-invariant labels (group_matrix = constant columns) the
+#' result is the same at every t and equals the global scalar metric.
+#'
+#' @param group_matrix  n x m integer matrix of estimated group labels
+#' @param true_groups   length-n integer vector of true labels
+#' @param K             number of groups
+#' @param m             number of time points
+#' @return list(
+#'   Acc_t  = length-m numeric vector of per-t accuracy,
+#'   ARI_t  = length-m numeric vector of per-t ARI,
+#'   F1_t   = length-m numeric vector of per-t macro-F1,
+#'   Acc_mean, ARI_mean, F1_mean  = means over t (ignoring NA)
+#' )
+.per_t_classif <- function(group_matrix, true_groups, K, m) {
+  Acc_t <- numeric(m)
+  ARI_t <- numeric(m)
+  F1_t  <- numeric(m)
+
+  for (t in seq_len(m)) {
+    lbl <- group_matrix[, t]
+    ok  <- which(!is.na(lbl) & lbl >= 1L & lbl <= K)
+    if (length(ok) < 2L) {
+      Acc_t[t] <- NA_real_; ARI_t[t] <- NA_real_; F1_t[t] <- NA_real_
+      next
+    }
+    pred_t <- lbl[ok]; true_t <- true_groups[ok]
+    Acc_t[t] <- .acc_t(pred_t, true_t, K)
+    ARI_t[t] <- .ari_t(pred_t, true_t)
+    F1_t[t]  <- .f1_t(pred_t, true_t, K)
+  }
+
+  list(
+    Acc_t    = Acc_t,
+    ARI_t    = ARI_t,
+    F1_t     = F1_t,
+    Acc_mean = mean(Acc_t, na.rm = TRUE),
+    ARI_mean = mean(ARI_t, na.rm = TRUE),
+    F1_mean  = mean(F1_t,  na.rm = TRUE)
+  )
+}
+
+# M2: merge F1.  AFEM reads merge_mat; baselines threshold estimated gap.
+.M2 <- function(fit, G_true, G_al, perm, m, K, is_afem) {
+  if (any(is.na(G_al))) return(NA_real_)
+  pairs    <- combn(K, 2, simplify = FALSE)
+  eps_frac <- 0.10
+  nm_pairs <- sapply(pairs, function(p) paste0("(",p[1],",",p[2],")"))
+
+  true_inds <- setNames(lapply(pairs, function(p) {
+    eps <- eps_frac * abs(G_true[p[1],1] - G_true[p[2],1])
+    abs(G_true[p[1],] - G_true[p[2],]) < max(eps, 1e-10)
+  }), nm_pairs)
+
+  est_inds <- setNames(lapply(pairs, function(p) rep(FALSE, m)), nm_pairs)
+
+  if (is_afem && !is.null(fit$merge_info) &&
+      !is.null(fit$merge_info$merge_mat)) {
+    mm <- fit$merge_info$merge_mat
+    for (ke in seq_len(K)) for (le in seq_len(K)) {
+      if (le >= ke) next
+      kt <- which(perm==ke); lt <- which(perm==le)
+      nm <- paste0("(", min(kt,lt), ",", max(kt,lt), ")")
+      if (nm %in% nm_pairs)
+        est_inds[[nm]] <- est_inds[[nm]] | as.logical(mm[ke,le,])
+    }
+  } else {
+    for (p in pairs) {
+      nm  <- paste0("(",p[1],",",p[2],")")
+      eps <- eps_frac * max(abs(G_al[p[1],1]-G_al[p[2],1]), 1e-10)
+      est_inds[[nm]] <- abs(G_al[p[1],] - G_al[p[2],]) < eps
+    }
+  }
+
+  TP<-FP<-FN <- 0L
+  for (nm in nm_pairs) {
+    tr<-true_inds[[nm]]; es<-est_inds[[nm]]
+    TP<-TP+sum(tr&es); FP<-FP+sum(!tr&es); FN<-FN+sum(tr&!es)
+  }
+  d <- 2*TP+FP+FN; if (d==0) NA_real_ else 2*TP/d
+}
+```
+
+## GAP-STATISTIC MERGE DETECTION  (MG1 / MG2)
+
+```{r}
+#
+# For each pair of estimated groups (k, l), we detect whether they
+# have merged at time t by comparing the within-pair gap
+#   gap_kl(t) = ||gamma_hat[k,t] - gamma_hat[l,t]||
+# to a data-driven threshold derived from the gap statistic:
+#
+#   threshold = median(gap_kl over all t) * gap_mult
+#
+# A "merge event" at t is declared when gap_kl(t) < threshold AND
+# that condition holds for at least min_run consecutive time points.
+#
+# MG1 - Gap-statistic merge F1:
+#   Binary classification of (pair, t) as merged/not-merged;
+#   threshold derived from the estimated gap distribution.
+#   Compared to true merge indicators from G_true.
+#
+# MG2 - Merge onset bias (mean signed lag):
+#   For each truly merging pair, the signed difference between
+#   the detected onset and the true onset (positive = late,
+#   negative = early, +Inf = missed).  Returns mean over pairs.
+
+#' True merge indicators from the true trajectory matrix G_true.
+#' A pair (k,l) is merged at t when ||G_true[k,t] - G_true[l,t]|| < eps_true,
+#' where eps_true = eps_frac * ||G_true[k,1] - G_true[l,1]||.
+.true_merge_inds <- function(G_true, K, m, eps_frac = 0.05) {
+  pairs    <- combn(K, 2, simplify = FALSE)
+  nm_pairs <- sapply(pairs, function(p) paste0("(",p[1],",",p[2],")"))
+  setNames(lapply(pairs, function(p) {
+    gap0 <- sqrt(sum((G_true[p[1],] - G_true[p[2],])^2))  # global scale
+    if (gap0 < 1e-10) return(rep(TRUE, m))                 # always merged
+    eps  <- eps_frac * max(abs(G_true[p[1],1] - G_true[p[2],1]), 1e-10)
+    abs(G_true[p[1],] - G_true[p[2],]) < eps
+  }), nm_pairs)
+}
+
+#' Estimated merge indicators via gap statistic on gamma_hat.
+#' threshold = gap_mult * median(gap_kl) across t; run-length filter applied.
+.est_merge_inds_gap <- function(G_al, K, m, gap_mult = 0.3, min_run = 2L) {
+  pairs    <- combn(K, 2, simplify = FALSE)
+  nm_pairs <- sapply(pairs, function(p) paste0("(",p[1],",",p[2],")"))
+  setNames(lapply(pairs, function(p) {
+    gap_t <- abs(G_al[p[1],] - G_al[p[2],])   # length-m scalar gaps
+    thr   <- gap_mult * median(gap_t, na.rm = TRUE)
+    raw   <- !is.na(gap_t) & gap_t < thr
+    # run-length filter: require min_run consecutive TRUE
+    if (min_run <= 1L) return(raw)
+    out <- raw
+    rle_r <- rle(raw)
+    ends  <- cumsum(rle_r$lengths)
+    starts <- c(1L, ends[-length(ends)] + 1L)
+    for (j in seq_along(rle_r$values))
+      if (rle_r$values[j] && rle_r$lengths[j] < min_run)
+        out[starts[j]:ends[j]] <- FALSE
+    out
+  }), nm_pairs)
+}
+
+#' MG1: merge F1 using gap-statistic estimated merge indicators.
+.MG1 <- function(G_al, G_true, K, m, gap_mult = 0.3, min_run = 2L) {
+  if (is.null(G_al) || any(is.na(G_al))) return(NA_real_)
+  true_inds <- .true_merge_inds(G_true, K, m)
+  est_inds  <- .est_merge_inds_gap(G_al, K, m, gap_mult, min_run)
+  nm_pairs  <- names(true_inds)
+
+  # Only evaluate pairs that are truly merging in at least one time point
+  active <- names(Filter(any, true_inds))
+  if (!length(active)) return(NA_real_)   # Setting 0: no merges
+
+  TP<-FP<-FN <- 0L
+  for (nm in nm_pairs) {
+    tr <- true_inds[[nm]]; es <- est_inds[[nm]]
+    TP <- TP+sum(tr&es); FP <- FP+sum(!tr&es); FN <- FN+sum(tr&!es)
+  }
+  d <- 2*TP+FP+FN; if (d==0) NA_real_ else 2*TP/d
+}
+
+#' MG2: mean merge-onset bias using gap-statistic detection.
+#' Returns mean signed lag (in [0,1] time units) over active pairs.
+#' +Inf = merge missed; NA if no truly merging pairs.
+.MG2 <- function(G_al, G_true, K, m, t_seq, gap_mult = 0.3, min_run = 2L) {
+  if (is.null(G_al) || any(is.na(G_al))) return(NA_real_)
+  true_inds <- .true_merge_inds(G_true, K, m)
+  est_inds  <- .est_merge_inds_gap(G_al, K, m, gap_mult, min_run)
+  active    <- names(Filter(any, true_inds))
+  if (!length(active)) return(NA_real_)
+
+  biases <- vapply(active, function(nm) {
+    t_true <- t_seq[which(true_inds[[nm]])[1]]   # true onset
+    det    <- which(est_inds[[nm]])
+    t_est  <- if (length(det) == 0L) Inf else t_seq[det[1]]
+    t_est - t_true
+  }, numeric(1))
+  mean(biases[is.finite(biases)], na.rm = TRUE)   # mean over detected pairs
+}
+```
+
+## K-ESTIMATION L1 / L2 NORMS (over time)
+
+```{r}
+#
+# For each detector that produces a per-time estimated number of distinct
+# groups K_hat(t), compute the integer-valued discrepancy against the truth
+# K_true(t) and summarize it as:
+#
+#   L1 = sum_t |K_hat(t) - K_true(t)|
+#   L2 = sqrt( sum_t (K_hat(t) - K_true(t))^2 )
+#
+# These are GLOBAL totals (not per-time means), giving the full per-replication
+# K-error budget.  L1 is a count of "wrong-K" time points (weighted by error
+# magnitude); L2 emphasises larger gaps.
+#
+# Two derivations of K_hat(t) are supported here:
+#
+#   GAP   (.MG_L1L2):  Derived from per-pair gap-threshold indicators
+#                     via transitive closure.  At each t, build an
+#                     equivalence relation on {1..K} where (k,l) are
+#                     equivalent iff that pair is flagged as merged.
+#                     K_hat(t) = number of equivalence classes.
+#
+#   HIER  (.MH_L1L2): Derived from Ward hierarchical clustering of the
+#                     n estimated beta values at t with K selected via
+#                     the gap statistic (Tibshirani et al. 2001).  Same
+#                     code path as MH1/MH2 above.
+
+#' Transitive closure of per-pair merge indicators at a single time t.
+#' pair_mat: K x K logical, symmetric, diagonal TRUE.
+#' Returns the number of connected components (1..K).
+.n_components <- function(pair_mat, K) {
+  visited <- logical(K); comps <- 0L
+  for (k in seq_len(K)) {
+    if (visited[k]) next
+    comps <- comps + 1L
+    queue <- k
+    while (length(queue)) {
+      cur <- queue[1]; queue <- queue[-1]; visited[cur] <- TRUE
+      nbs <- which(pair_mat[cur, ] & !visited)
+      queue <- c(queue, nbs)
+    }
+  }
+  as.integer(comps)
+}
+
+#' Convert a list of per-pair logical vectors (length m) into a length-m
+#' integer vector K_hat(t) via transitive closure.  pair_inds is named with
+#' "(a,b)" style names (a < b).
+.khat_from_pair_inds <- function(pair_inds, K, m) {
+  vapply(seq_len(m), function(t) {
+    pm <- diag(TRUE, K)
+    for (nm in names(pair_inds)) {
+      ab  <- as.integer(strsplit(gsub("[()]", "", nm), ",")[[1]])
+      v   <- pair_inds[[nm]][t]
+      if (isTRUE(v)) {
+        pm[ab[1], ab[2]] <- TRUE
+        pm[ab[2], ab[1]] <- TRUE
+      }
+    }
+    .n_components(pm, K)
+  }, integer(1))
+}
+
+#' MG_L1 / MG_L2: K-estimation L1/L2 norms via gap-statistic merge detection.
+#' Returns list(L1 = sum |K_hat - K_true|, L2 = sqrt(sum sq), K_hat_vec).
+.MG_L1L2 <- function(G_al, G_true, K, m,
+                     gap_mult = 0.3, min_run = 2L, eps_frac = 0.05) {
+  if (is.null(G_al) || any(is.na(G_al)))
+    return(list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, m)))
+  est_inds  <- .est_merge_inds_gap(G_al, K, m, gap_mult, min_run)
+  K_hat_vec <- .khat_from_pair_inds(est_inds, K, m)
+  K_true_v  <- .true_K_t(G_true, K, m, eps_frac = eps_frac)
+  diffs     <- K_hat_vec - K_true_v
+  list(L1        = sum(abs(diffs)),
+       L2        = sqrt(sum(diffs^2)),
+       K_hat_vec = K_hat_vec)
+}
+```
+
+## HIERARCHICAL K-TEST MERGE DETECTION  (MH1 / MH2)
+
+```{r}
+#
+# At each time point t, the n estimated coefficient values
+#   beta_hat_i(t) = gamma_hat[group_matrix[i,t], t]   (scalar, p=1)
+# are treated as a 1-D sample.  The true number of distinct groups
+# at t is K_true(t) = number of distinct values in G_true[,t] (up to eps).
+#
+# We apply Ward hierarchical clustering to {beta_hat_i(t)} and
+# select the number of clusters K_hat(t) via the gap statistic
+# (Tibshirani et al. 2001) using a Uniform[min,max] reference.
+#
+# MH1 - K-estimation accuracy:
+#   Mean over t of 1{K_hat(t) == K_true(t)}.
+#
+# MH2 - Mean absolute K-estimation error:
+#   Mean over t of |K_hat(t) - K_true(t)|.
+#
+# Both metrics use only time points where at least 2 distinct
+# beta values exist (degenerate time points are skipped).
+
+#' True number of distinct groups at each time point.
+#' Groups k,l are considered merged at t when
+#'   |G_true[k,t] - G_true[l,t]| < eps_frac * range(G_true[,t]).
+.true_K_t <- function(G_true, K, m, eps_frac = 0.05) {
+  vapply(seq_len(m), function(t) {
+    g  <- G_true[, t]
+    rg <- diff(range(g))
+    if (rg < 1e-10) return(1L)     # all groups identical
+    eps <- eps_frac * rg
+    # count connected components under eps-proximity graph
+    adj <- outer(g, g, function(a, b) abs(a-b) < eps)
+    # simple flood-fill
+    visited <- logical(K); comps <- 0L
+    for (k in seq_len(K)) {
+      if (visited[k]) next
+      comps <- comps + 1L
+      queue <- k
+      while (length(queue)) {
+        cur <- queue[1]; queue <- queue[-1]; visited[cur] <- TRUE
+        nbs <- which(adj[cur,] & !visited)
+        queue <- c(queue, nbs)
+      }
+    }
+    as.integer(comps)
+  }, integer(1))
+}
+
+#' Gap statistic for 1-D hierarchical (Ward) clustering.
+#' Selects K_hat in 1..K_max using B uniform reference samples.
+#' Returns selected K (integer).
+.gap_select_K <- function(x, K_max, B = 20L) {
+  x <- x[is.finite(x)]
+  n <- length(x)
+  if (n < 2L) return(1L)
+  K_max <- min(K_max, n - 1L)
+  if (K_max < 1L) return(1L)
+
+  # Within-cluster sum of squared distances for Ward on x
+  wk <- function(labels) {
+    ks <- unique(labels)
+    sum(vapply(ks, function(k) {
+      xk <- x[labels == k]
+      if (length(xk) < 2L) return(0)
+      sum((xk - mean(xk))^2)
+    }, numeric(1)))
+  }
+
+  # Observed log W_k
+  obs_logW <- vapply(seq_len(K_max), function(k) {
+    if (k == 1L) return(log(wk(rep(1L, n))))
+    h  <- hclust(dist(x), method = "ward.D2")
+    lb <- cutree(h, k = k)
+    w  <- wk(lb); if (w <= 0) return(-Inf) else log(w)
+  }, numeric(1))
+
+  # Reference log W_k from B uniform samples
+  lo <- min(x); hi <- max(x)
+  ref_logW <- matrix(NA_real_, B, K_max)
+  for (b in seq_len(B)) {
+    x_ref <- runif(n, lo, hi)
+    ref_logW[b, ] <- vapply(seq_len(K_max), function(k) {
+      if (k == 1L) return(log(sum((x_ref - mean(x_ref))^2)))
+      h  <- hclust(dist(x_ref), method = "ward.D2")
+      lb <- cutree(h, k = k)
+      w  <- wk(lb); if (w <= 0) return(-Inf) else log(w)
+    }, numeric(1))
+  }
+
+  gap   <- colMeans(ref_logW, na.rm = TRUE) - obs_logW
+  s_gap <- apply(ref_logW, 2, sd, na.rm = TRUE) * sqrt(1 + 1/B)
+
+  # Tibshirani criterion: smallest K s.t. gap[K] >= gap[K+1] - s[K+1]
+  for (k in seq_len(K_max - 1L))
+    if (gap[k] >= gap[k+1] - s_gap[k+1]) return(k)
+  K_max
+}
+
+#' MH1 and MH2: K-estimation accuracy and MAE via hierarchical gap statistic.
+#' Returns list(MH1 = accuracy, MH2 = mean_abs_error).
+.MH <- function(fit, G_true, K, m, t_seq, B_gap = 10L) {
+  # Extract per-(i,t) estimated beta scalar from group_matrix + gamma_hat
+  gmat <- fit$group_matrix   # n x m integer labels
+  ghat <- fit$gamma_hat      # K x m
+
+  if (is.null(gmat) || is.null(ghat) || any(is.na(ghat)))
+    return(list(MH1=NA_real_, MH2=NA_real_))
+
+  n    <- nrow(gmat)
+  K_true_t <- .true_K_t(G_true, K, m)
+
+  accs  <- numeric(0)
+  errs  <- numeric(0)
+
+  for (t in seq_len(m)) {
+    # Per-subject estimated beta at time t
+    lbl_t  <- gmat[, t]
+    valid  <- which(!is.na(lbl_t) & lbl_t >= 1L & lbl_t <= K)
+    if (length(valid) < 2L) next
+
+    beta_t <- ghat[lbl_t[valid], t]   # scalar per subject (p=1)
+    if (length(unique(beta_t)) < 2L) {
+      # All same value - K_hat = 1
+      K_hat <- 1L
+    } else {
+      K_max <- min(K, length(unique(beta_t)))
+      K_hat <- tryCatch(.gap_select_K(beta_t, K_max, B = B_gap),
+                        error = function(e) 1L)
+    }
+    accs <- c(accs, as.integer(K_hat == K_true_t[t]))
+    errs <- c(errs, abs(K_hat - K_true_t[t]))
+  }
+
+  if (!length(accs)) return(list(MH1=NA_real_, MH2=NA_real_))
+  list(MH1 = mean(accs), MH2 = mean(errs))
+}
+
+# Master function: returns named list of scalar + vector metrics
+compute_metrics <- function(fit, dat, is_afem = FALSE) {
+  K <- dat$K; m <- ncol(dat$Y); t_seq <- dat$t_seq; n <- nrow(dat$Y)
+  na_vec <- rep(NA_real_, m)
+  na_out <- list(
+    T1=NA, T2=NA,
+    C1=NA, C2=NA, C3=NA, C4=NA,
+    M2=NA, MG1=NA, MG2=NA, MH1=NA, MH2=NA,
+    alpha_err=NA, cpu=NA,
+    Acc_t=na_vec, ARI_t=na_vec, F1_t=na_vec,
+    Acc_mean=NA, ARI_mean=NA, F1_mean=NA
+  )
+  if (is.null(fit) || is.null(fit$gamma_hat) || all(is.na(fit$gamma_hat)))
+    return(na_out)
+
+  al   <- tryCatch(.align_G(fit$gamma_hat, dat$G, K),
+                   error=function(e) list(G_al=fit$gamma_hat, perm=seq_len(K)))
+  G_al <- al$G_al; perm <- al$perm; sg <- fit$subject_group
+
+  # ---- Resolve group_matrix ----
+  # Priority 1: method returns a proper n x m group_matrix (all methods do)
+  # Priority 2: broadcast subject_group row-wise, masking missing (i,t) cells
+  if (!is.null(fit$group_matrix) &&
+      is.matrix(fit$group_matrix) &&
+      nrow(fit$group_matrix) == n &&
+      ncol(fit$group_matrix) == m) {
+    gmat <- fit$group_matrix
+  } else {
+    # Fallback: replicate each subject's global label across time,
+    # then mask cells where Y is NA (subject was not observed at t)
+    gmat <- matrix(sg, nrow = n, ncol = m, byrow = FALSE)
+    obs_mask <- !is.na(dat$Y)
+    gmat[!obs_mask] <- NA_integer_
+  }
+
+  # ---- Per-time-point Acc / ARI / F1 from group_matrix ----
+  # Each time point t is aligned independently via Hungarian matching,
+  # using only subjects observed at t (non-NA rows of gmat[,t]).
+  pt <- .per_t_classif(gmat, dat$true_groups, K, m)
+
+  # ---- Hierarchical K-test (shares gmat) ----
+  fit_mh <- fit; fit_mh$group_matrix <- gmat
+  mh <- .MH(fit_mh, dat$G, K, m, t_seq, B_gap = 10L)
+
+  list(
+    T1  = .T1(G_al, dat$G),
+    T2  = .T2(G_al, dat$G, K),
+    C1  = .C1(dat$true_groups, sg),
+    C2  = .C2(sg, dat$true_groups, K),
+    C3  = .C3(dat$true_groups, sg),
+    C4  = .C4(sg, dat$true_groups, K),
+    M2  = .M2(fit, dat$G, G_al, perm, m, K, is_afem),
+    MG1 = .MG1(G_al, dat$G, K, m),
+    MG2 = .MG2(G_al, dat$G, K, m, t_seq),
+    MH1 = mh$MH1,
+    MH2 = mh$MH2,
+    alpha_err = .alpha_rmse(fit$alpha, dat$alpha_true),
+    cpu = if (!is.null(fit$time_sec)) unname(fit$time_sec) else NA_real_,
+    # Per-time-point classification (vectors, length m)
+    Acc_t    = pt$Acc_t,
+    ARI_t    = pt$ARI_t,
+    F1_t     = pt$F1_t,
+    # Their averages (scalars)
+    Acc_mean = pt$Acc_mean,
+    ARI_mean = pt$ARI_mean,
+    F1_mean  = pt$F1_mean
+  )
+}
+```
+
+## 5.  EXTENDED MEASUREMENT FUNCTIONS  (beta-array + merge K-hat detection)
+
+```{r}
+#
+# These are the second-batch metrics that operate on fit$beta_hat_arr (n x m x p)
+# rather than on subject_group / group_matrix. They re-cluster the estimated
+# beta cloud at each time point and produce both merge-F1 scores and
+# K_hat(t) trajectories, plus their L1/L2 errors against K_true(t).
+#
+# The originals reference globals K, M, N. We keep that contract internally:
+# compute_metrics() temporarily injects K, M, N into globalenv() before
+# invoking these helpers, then restores prior bindings on exit.
+# ----------------------------------------------------------------------------
+
+.build_G_ref <- function(dat) {
+  if (!is.null(dat$Gamma_true)) {
+    Gt <- dat$Gamma_true
+    p  <- dim(Gt)[3]
+    G_ref <- matrix(NA_real_, K, M)
+    for (k in seq_len(K))
+      for (tt in seq_len(M))
+        G_ref[k, tt] <- if (p == 1L) Gt[k,tt,1L] else sqrt(sum(Gt[k,tt,]^2))
+    G_ref
+  } else dat$G
+}
+
+.traj_perm <- function(gamma_hat, G_ref) {
+  if (is.null(gamma_hat) || anyNA(gamma_hat)) return(seq_len(K))
+  cost <- matrix(NA_real_, K, K)
+  for (a in seq_len(K))
+    for (b in seq_len(K))
+      cost[a, b] <- sum((gamma_hat[a,] - G_ref[b,])^2, na.rm = TRUE)
+  as.integer(clue::solve_LSAP(cost, maximum = FALSE))
+}
+
+measure_RMSE <- function(fit, dat) {
+  bha <- fit$beta_hat_arr; bta <- dat$beta_true
+  if (is.null(bha) || is.null(bta)) return(NA_real_)
+  p <- min(dim(bha)[3], dim(bta)[3])
+  sqrt(mean((bha[,,seq_len(p),drop=FALSE] -
+             bta[,,seq_len(p),drop=FALSE])^2, na.rm = TRUE))
+}
+
+measure_grp_acc <- function(fit, perm, dat) {
+  sg  <- fit$subject_group; tru <- dat$true_groups
+  if (is.null(sg)) return(NA_real_)
+  sg <- as.integer(sg)
+  sg[is.na(sg) | sg < 1L | sg > K] <- 1L
+  mean(perm[sg] == tru, na.rm = TRUE)
+}
+
+.cluster_eval_t <- function(X_t, tru, K_eff, method) {
+  ## Returns c(Acc, ARI, F1) for a single time point. Used by
+  ## measure_beta_classif to produce per-time classification metrics
+  ## from a re-clustering of the beta cloud.
+  na3 <- c(Acc = NA_real_, ARI = NA_real_, F1 = NA_real_)
+  ok <- which(rowSums(is.na(X_t)) == 0L)
+  if (length(ok) < K_eff * 2L) return(na3)
+  Xok <- X_t[ok,,drop = FALSE]; tok <- tru[ok]
+  ## When K_eff == 1, every subject shares the same effective class at this
+  ## time; any partition is trivially "correct" after relabelling, so Acc=1
+  ## and F1=1. ARI is degenerate (only one true class) so we return NA.
+  if (K_eff < 2L) return(c(Acc = 1.0, ARI = NA_real_, F1 = 1.0))
+  lbl <- if (method == "km") {
+    km <- tryCatch(kmeans(Xok, centers = K_eff, nstart = 10L, iter.max = 100L),
+                   error = function(e) NULL)
+    if (is.null(km)) return(na3)
+    as.integer(km$cluster)
+  } else {
+    if (nrow(Xok) <= K_eff) return(na3)
+    hc <- tryCatch(hclust(dist(Xok), method = "complete"), error = function(e) NULL)
+    if (is.null(hc)) return(na3)
+    as.integer(cutree(hc, k = K_eff))
+  }
+  ## Hungarian alignment of cluster labels to effective true labels
+  cost <- matrix(0L, K_eff, K_eff)
+  for (i in seq_along(tok)) {
+    a <- lbl[i]; b <- tok[i]
+    if (!is.na(a) && !is.na(b) && a >= 1L && a <= K_eff && b >= 1L && b <= K_eff)
+      cost[a, b] <- cost[a, b] + 1L
+  }
+  perm_t <- as.integer(clue::solve_LSAP(cost, maximum = TRUE))
+  pred   <- perm_t[lbl]
+
+  Acc <- mean(pred == tok, na.rm = TRUE)
+  ## ARI is permutation-invariant, no need to use the permuted labels
+  ARI <- if (length(unique(lbl)) < 2L) NA_real_
+         else mclust::adjustedRandIndex(tok, lbl)
+  ## Macro-F1 over the K_eff effective classes
+  f1s <- vapply(seq_len(K_eff), function(k) {
+    tp <- sum(pred == k & tok == k)
+    fp <- sum(pred == k & tok != k)
+    fn <- sum(pred != k & tok == k)
+    if (2*tp + fp + fn == 0) NA_real_ else 2*tp / (2*tp + fp + fn)
+  }, numeric(1))
+  F1 <- mean(f1s, na.rm = TRUE)
+
+  c(Acc = Acc, ARI = ARI, F1 = F1)
+}
+
+## Backward-compatible scalar wrapper (returns Acc only).
+.cluster_acc_t <- function(X_t, tru, K_eff, method) {
+  unname(.cluster_eval_t(X_t, tru, K_eff, method)["Acc"])
+}
+
+# Effective target at time t:
+#   - Take gamma_k(t) for k = 1..K (the scalar trajectory dat$G[,t]).
+#   - Round into tolerance-equivalence classes (tol = 5% of range(dat$G)).
+#   - Each subject's effective label is the class index of their static
+#     group's trajectory value at time t.
+#   - K_eff(t) = number of distinct classes at time t.
+.effective_target_at_t <- function(G_true_t, true_groups, tol) {
+  K_ <- length(G_true_t)
+  level_rep <- numeric(0L)      # representative values already seen
+  level_idx <- integer(K_)      # each row's class index
+  for (k in seq_len(K_)) {
+    v <- G_true_t[k]
+    if (length(level_rep) == 0L) {
+      level_rep <- v; level_idx[k] <- 1L
+    } else {
+      d <- abs(level_rep - v)
+      j <- which.min(d)
+      if (d[j] < tol) {
+        level_idx[k] <- j
+      } else {
+        level_rep  <- c(level_rep, v)
+        level_idx[k] <- length(level_rep)
+      }
+    }
+  }
+  list(tok_effective = level_idx[true_groups],
+       K_eff = length(level_rep))
+}
+
+
+# Length-M vector of true effective K per time point, computed from dat$G
+# using the same tolerance-equivalence rule as .effective_target_at_t.
+# Tolerance: 5% of the global trajectory range.
+.effective_K_trajectory <- function(dat) {
+  if (is.null(dat$G)) return(rep(K, M))
+  tol <- 0.05 * diff(range(dat$G, na.rm = TRUE))
+  vapply(seq_len(M), function(tt) {
+    G_t <- dat$G[, tt]
+    level_rep <- numeric(0L)
+    for (k in seq_len(K)) {
+      v <- G_t[k]
+      if (length(level_rep) == 0L) {
+        level_rep <- v
+      } else {
+        if (min(abs(level_rep - v)) >= tol)
+          level_rep <- c(level_rep, v)
+      }
+    }
+    length(level_rep)
+  }, integer(1))
+}
+
+measure_beta_classif <- function(fit, dat, method = "km") {
+  ## Per-time recluster of fit$beta_hat_arr[,t,]: cluster the n x p beta
+  ## cloud at each time t into K_eff(t) clusters, align labels to the
+  ## effective truth via Hungarian, and compute Acc / ARI / F1.
+  ## Returns list(Acc_mean, ARI_mean, F1_mean, Acc_t, ARI_t, F1_t).
+  na_out <- list(Acc_mean = NA_real_, ARI_mean = NA_real_, F1_mean = NA_real_,
+                 Acc_t = rep(NA_real_, M),
+                 ARI_t = rep(NA_real_, M),
+                 F1_t  = rep(NA_real_, M))
+  bha <- fit$beta_hat_arr; tru <- dat$true_groups
+  if (is.null(bha) || is.null(dat$G)) return(na_out)
+  tol <- 0.05 * diff(range(dat$G, na.rm = TRUE))
+  mat <- vapply(seq_len(M), function(tt) {
+    eff <- .effective_target_at_t(dat$G[, tt], tru, tol)
+    .cluster_eval_t(matrix(bha[, tt, ], nrow = N),
+                    eff$tok_effective, eff$K_eff, method)
+  }, numeric(3))   # 3 x M  (rows: Acc, ARI, F1)
+  list(Acc_mean = mean(mat["Acc", ], na.rm = TRUE),
+       ARI_mean = mean(mat["ARI", ], na.rm = TRUE),
+       F1_mean  = mean(mat["F1",  ], na.rm = TRUE),
+       Acc_t = mat["Acc", ],
+       ARI_t = mat["ARI", ],
+       F1_t  = mat["F1",  ])
+}
+
+.merge_scores <- function(true_mg, est_mg) {
+  if (is.null(est_mg) || length(est_mg) != length(true_mg))
+    return(list(F1 = NA_real_, TP = NA, FP = NA, FN = NA, TN = NA))
+  tp <- sum( true_mg &  est_mg, na.rm = TRUE)
+  fp <- sum(!true_mg &  est_mg, na.rm = TRUE)
+  fn <- sum( true_mg & !est_mg, na.rm = TRUE)
+  tn <- sum(!true_mg & !est_mg, na.rm = TRUE)
+  d  <- 2*tp + fp + fn
+  list(F1 = if (d == 0L) NA_real_ else 2*tp / d,
+       TP = tp, FP = fp, FN = fn, TN = tn)
+}
+
+measure_merge_gamma_thr <- function(fit, dat, q_thr = 0.10) {
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  gh <- fit$gamma_hat
+  if (is.null(gh) || anyNA(gh))
+    return(c(.merge_scores(true_mg, NULL),
+             list(L1 = NA_real_, L2 = NA_real_,
+                  K_hat_vec = rep(NA_integer_, M))))
+
+  burn  <- seq_len(max(1L, round(0.20 * M)))
+  pairs <- combn(K, 2, simplify = FALSE)
+
+  # M x n_pair matrix of pairwise gamma distances at each time
+  pdist <- do.call(cbind, lapply(pairs, function(p) {
+    d <- gh[p[1], , drop = FALSE] - gh[p[2], , drop = FALSE]
+    sqrt(colSums(d^2))
+  }))
+  if (!is.matrix(pdist)) pdist <- matrix(pdist, ncol = 1)
+
+  # per-pair threshold = q * median of burn-in distances
+  thrs <- apply(pdist[burn, , drop = FALSE], 2,
+                function(d) q_thr * median(d, na.rm = TRUE))
+
+  # below-threshold mask: M x n_pair boolean. Per row = which pairs are merged.
+  below <- t(t(pdist) < thrs)        # broadcasts thrs along columns
+  if (!is.matrix(below)) below <- matrix(below, ncol = ncol(pdist))
+
+  est_mg <- tryCatch(
+    apply(below, 1, any, na.rm = TRUE),
+    error = function(e) NULL)
+
+  # K_hat(t) via transitive closure of below-threshold pairs.
+  # Each k starts as its own component; for each merged pair (a, b),
+  # union their components. Final K_hat = number of distinct components.
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    parent <- seq_len(K)
+    find_root <- function(x) {
+      while (parent[x] != x) x <- parent[x]
+      x
+    }
+    union_pair <- function(a, b) {
+      ra <- find_root(a); rb <- find_root(b)
+      if (ra != rb) parent[rb] <<- ra
+    }
+    pair_below <- below[tt, ]
+    pair_below[is.na(pair_below)] <- FALSE
+    if (any(pair_below)) {
+      for (pi in which(pair_below)) {
+        p <- pairs[[pi]]
+        union_pair(p[1], p[2])
+      }
+    }
+    roots <- vapply(seq_len(K), find_root, integer(1))
+    length(unique(roots))
+  }, integer(1)), error = function(e) rep(NA_integer_, M))
+
+  scores <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+measure_merge_hc_beta <- function(fit, dat) {
+  # Silhouette-based K_hat(t) from hierarchical clustering on beta_hat[:, t, :].
+  # At each t: fit complete-linkage hclust on the N x p beta matrix, cut into
+  # k = 2..K clusters, compute mean silhouette width, pick K_hat = argmax.
+  # k = 1 has undefined silhouette -> fallback when no k >= 2 attains
+  # a positive mean silhouette width.
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  bha <- fit$beta_hat_arr
+  if (is.null(bha))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  .silhouette_width <- function(D, lbl) {
+    Dm <- as.matrix(D)
+    n  <- nrow(Dm)
+    clusters <- unique(lbl)
+    if (length(clusters) < 2L) return(-Inf)
+    s <- numeric(n)
+    for (i in seq_len(n)) {
+      own    <- lbl[i]
+      in_own <- which(lbl == own & seq_len(n) != i)
+      a <- if (length(in_own) == 0L) 0 else mean(Dm[i, in_own])
+      other <- setdiff(clusters, own)
+      b_vals <- vapply(other, function(c_) mean(Dm[i, lbl == c_]), numeric(1))
+      b <- if (length(b_vals) == 0L) Inf else min(b_vals)
+      s[i] <- if (max(a, b) <= 0) 0 else (b - a) / max(a, b)
+    }
+    mean(s, na.rm = TRUE)
+  }
+
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    X_t <- matrix(bha[, tt, ], nrow = N)
+    ok  <- which(rowSums(is.na(X_t)) == 0L)
+    if (length(ok) < K + 1L) return(NA_integer_)
+    Xok <- X_t[ok, , drop = FALSE]
+    D   <- dist(Xok)
+    hc  <- tryCatch(hclust(D, method = "complete"), error = function(e) NULL)
+    if (is.null(hc)) return(NA_integer_)
+    widths <- vapply(2L:K, function(k) {
+      lbl <- as.integer(cutree(hc, k = k))
+      .silhouette_width(D, lbl)
+    }, numeric(1))
+    best_w <- max(widths, na.rm = TRUE)
+    K_hat  <- if (!is.finite(best_w) || best_w <= 0) 1L
+              else (2L:K)[which.max(widths)]
+    as.integer(K_hat)
+  }, integer(1)), error = function(e) NULL)
+
+  if (is.null(K_hat_vec))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  est_mg  <- K_hat_vec < K
+  scores  <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+measure_merge_gap_beta <- function(fit, dat, B_ref = 20L) {
+  # Classic Tibshirani-Walther-Hastie gap statistic on the N x p beta cloud
+  # at each time t to pick K_hat(t) in {1, ..., K}.
+  #
+  #   W_k    = kmeans tot.withinss
+  #   W_k*_b = same quantity on a uniform reference sample drawn from the
+  #             axis-aligned bounding box of the data (one box per dimension)
+  #   Gap(k) = mean_b log(W_k*_b) - log(W_k)
+  #   s_k    = sd_b(log W_k*_b) * sqrt(1 + 1 / B_ref)
+  #   K_hat  = smallest k such that Gap(k) >= Gap(k+1) - s_{k+1}   (Tibshirani)
+  #
+  # Merge detected when K_hat(t) < K.
+  true_mg <- dat$true_merge
+  K_true  <- .effective_K_trajectory(dat)
+  bha <- fit$beta_hat_arr
+  if (is.null(bha))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  .gap_select <- function(X, K_max, B_ref) {
+    n <- nrow(X); p <- ncol(X)
+    mins <- apply(X, 2, min); maxs <- apply(X, 2, max)
+    rngs <- maxs - mins
+    if (any(!is.finite(rngs)) || max(rngs) < 1e-12) return(1L)
+
+    W <- function(Xm, k) {
+      if (k <= 1L) {
+        cen <- colMeans(Xm)
+        return(sum((Xm - matrix(cen, nrow(Xm), p, byrow = TRUE))^2))
+      }
+      km <- tryCatch(kmeans(Xm, centers = k, nstart = 10L, iter.max = 100L),
+                     error = function(e) NULL)
+      if (is.null(km)) return(NA_real_)
+      km$tot.withinss
+    }
+
+    W_data <- vapply(seq_len(K_max), function(k) W(X, k), numeric(1))
+
+    logW_ref <- matrix(NA_real_, nrow = B_ref, ncol = K_max)
+    for (b in seq_len(B_ref)) {
+      Xref <- sapply(seq_len(p), function(j) runif(n, mins[j], maxs[j]))
+      if (!is.matrix(Xref)) Xref <- matrix(Xref, ncol = p)
+      for (k in seq_len(K_max)) {
+        w <- W(Xref, k)
+        logW_ref[b, k] <- if (is.finite(w) && w > 0) log(w) else NA_real_
+      }
+    }
+
+    gap_k <- colMeans(logW_ref, na.rm = TRUE) -
+             ifelse(W_data > 0, log(W_data), NA_real_)
+    sd_k  <- apply(logW_ref, 2, sd, na.rm = TRUE)
+    s_k   <- sd_k * sqrt(1 + 1 / B_ref)
+
+    K_hat <- K_max
+    for (k in seq_len(K_max - 1L)) {
+      if (is.finite(gap_k[k]) && is.finite(gap_k[k + 1L]) &&
+          gap_k[k] >= gap_k[k + 1L] - s_k[k + 1L]) {
+        K_hat <- k; break
+      }
+    }
+    as.integer(K_hat)
+  }
+
+  K_hat_vec <- tryCatch(vapply(seq_len(M), function(tt) {
+    X_t <- matrix(bha[, tt, ], nrow = N)
+    ok  <- which(rowSums(is.na(X_t)) == 0L)
+    if (length(ok) < K + 1L) return(NA_integer_)
+    Xok <- X_t[ok, , drop = FALSE]
+    .gap_select(Xok, K_max = K, B_ref = B_ref)
+  }, integer(1)), error = function(e) NULL)
+
+  if (is.null(K_hat_vec))
+    return(c(.merge_scores(true_mg, NULL), list(L1 = NA_real_, L2 = NA_real_, K_hat_vec = rep(NA_integer_, M))))
+
+  est_mg <- K_hat_vec < K
+  scores <- .merge_scores(true_mg, est_mg)
+
+  diffs <- K_hat_vec - K_true
+  L1 <- mean(abs(diffs),   na.rm = TRUE)
+  L2 <- sqrt(mean(diffs^2, na.rm = TRUE))
+
+  c(scores, list(L1 = L1, L2 = L2, K_hat_vec = K_hat_vec))
+}
+
+
+# Backward-compatible alias
+measure_merge_gap_gamma <- measure_merge_gap_beta
+
+measure_alpha_err <- function(fit, dat) {
+  if (is.null(fit$alpha) || is.null(dat$alpha_true)) return(NA_real_)
+  sqrt(mean((fit$alpha - dat$alpha_true)^2, na.rm = TRUE))
+}
+```
+
+## Master function: returns named list of scalar + vector metrics including the extended beta-array measures. Sets globals K, M, N for the duration of the call (with on.exit cleanup) so the verbatim measure_* functions above can access them via lexical scoping.
+
+```{r}
+compute_metrics_extended <- function(fit, dat, is_afem = FALSE) {
+  ## --- always-available metrics from the original module ---
+  base_out <- compute_metrics(fit, dat, is_afem = is_afem)
+
+  ## --- inject K, M, N for the verbatim global-reading measures ---
+  K_loc <- dat$K
+  M_loc <- ncol(dat$Y)
+  N_loc <- nrow(dat$Y)
+
+  prev_K <- if (exists("K", envir = globalenv())) get("K", envir = globalenv())
+  prev_M <- if (exists("M", envir = globalenv())) get("M", envir = globalenv())
+  prev_N <- if (exists("N", envir = globalenv())) get("N", envir = globalenv())
+
+  assign("K", K_loc, envir = globalenv())
+  assign("M", M_loc, envir = globalenv())
+  assign("N", N_loc, envir = globalenv())
+  on.exit({
+    if (is.null(prev_K)) rm("K", envir = globalenv()) else
+      assign("K", prev_K, envir = globalenv())
+    if (is.null(prev_M)) rm("M", envir = globalenv()) else
+      assign("M", prev_M, envir = globalenv())
+    if (is.null(prev_N)) rm("N", envir = globalenv()) else
+      assign("N", prev_N, envir = globalenv())
+  })
+
+  ## ---- extended scalar measures ----
+  na_merge <- list(F1 = NA_real_, L1 = NA_real_, L2 = NA_real_,
+                   K_hat_vec = rep(NA_integer_, M_loc))
+
+  rmse_beta <- tryCatch(measure_RMSE(fit, dat), error = function(e) NA_real_)
+
+  ## subject-level perm based on gamma alignment (used by measure_grp_acc)
+  G_ref <- tryCatch(.build_G_ref(dat), error = function(e) dat$G)
+  perm  <- tryCatch(.traj_perm(fit$gamma_hat, G_ref),
+                    error = function(e) seq_len(K_loc))
+  grp_acc <- tryCatch(measure_grp_acc(fit, perm, dat),
+                      error = function(e) NA_real_)
+
+  beta_km <- tryCatch(measure_beta_classif(fit, dat, method = "km"),
+                      error = function(e)
+                        list(Acc_mean=NA_real_, ARI_mean=NA_real_, F1_mean=NA_real_))
+  beta_hc <- tryCatch(measure_beta_classif(fit, dat, method = "hc"),
+                      error = function(e)
+                        list(Acc_mean=NA_real_, ARI_mean=NA_real_, F1_mean=NA_real_))
+
+  mg_thr <- tryCatch(measure_merge_gamma_thr(fit, dat),
+                     error = function(e) na_merge)
+  mg_hc  <- tryCatch(measure_merge_hc_beta(fit, dat),
+                     error = function(e) na_merge)
+  mg_gap <- tryCatch(measure_merge_gap_beta(fit, dat),
+                     error = function(e) na_merge)
+
+  alpha_err2 <- tryCatch(measure_alpha_err(fit, dat),
+                         error = function(e) NA_real_)
+
+  ## merge into the base output
+  c(base_out, list(
+    RMSE_beta       = rmse_beta,
+    grp_acc         = grp_acc,
+    ## --- beta-recluster classification, k-means (per-t Acc/ARI/F1, then mean) ---
+    beta_acc_km     = beta_km$Acc_mean,
+    beta_ari_km     = beta_km$ARI_mean,
+    beta_f1_km      = beta_km$F1_mean,
+    ## --- beta-recluster classification, hierarchical (Acc/ARI/F1) ---
+    beta_acc_hc     = beta_hc$Acc_mean,
+    beta_ari_hc     = beta_hc$ARI_mean,
+    beta_f1_hc      = beta_hc$F1_mean,
+    ## merge F1 / K_hat L1 / L2 from each detector
+    merge_thr_F1    = mg_thr$F1,
+    merge_thr_L1    = mg_thr$L1,
+    merge_thr_L2    = mg_thr$L2,
+    merge_hc_F1     = mg_hc$F1,
+    merge_hc_L1     = mg_hc$L1,
+    merge_hc_L2     = mg_hc$L2,
+    merge_gap_F1    = mg_gap$F1,
+    merge_gap_L1    = mg_gap$L1,
+    merge_gap_L2    = mg_gap$L2,
+    alpha_err_v2    = alpha_err2,
+    ## per-time vectors (length m), useful for plotting; not aggregated
+    beta_ari_t_km   = beta_km$ARI_t,
+    beta_ari_t_hc   = beta_hc$ARI_t,
+    K_hat_thr       = mg_thr$K_hat_vec,
+    K_hat_hc        = mg_hc$K_hat_vec,
+    K_hat_gap       = mg_gap$K_hat_vec
+  ))
+}
+```

@@ -1,0 +1,919 @@
+---
+title: "Grid experiment: full metric suite, 5 replications"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+Monte Carlo sweep over trajectory x K x m x n x exchange x missing mechanism x
+replication x method, with checkpointing and resume. Source: `weekly/2026July21/run_grid_2_full_metric_suite_rep5_cfg.R`
+(verbatim apart from the loading chunk). The two July21 run scripts differ
+only in `CFG`; the second one is included as an alternative chunk.
+
+```{r}
+# ============================================================
+# RUN GRID
+# Robust Monte Carlo sweep over:
+#   trajectory x K x m x n x exchange x missing mechanism
+#   x missing proportion x sigma x replication x method
+#
+# Features:
+#   * deterministic, cell-specific seeds
+#   * direct storage of all design factors
+#   * checkpointing and resume support
+#   * explicit fit/evaluation/simulation failure logs
+#   * safe aggregation when an entire group is NA
+# ============================================================
+```
+
+## 0.  AUTO-SOURCE
+
+```{r}
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+source_rmd("../../grid/data_simulation.Rmd")  # experiment/grid/ (moved to legacy/ on 2026-12-09)
+source_rmd("../../grid/evaluation.Rmd")
+
+suppressPackageStartupMessages(library(clue))
+```
+
+## 1.  CONFIG
+
+```{r}
+CFG <- list(
+  # --- sweep grids -------------------------------------------------------
+  traj_vals = c("crossing"),
+  K_vals    = c(2L),
+  m_vals    = c(12L, 24L, 60L),
+  n_vals    = c(100L, 200L),
+  ex_vals   = c(0.1, 0.2, 0.3),
+  miss_vals = c(
+    "none",
+    "random_entry",
+    "random_drop",
+    "random_exit",
+    "random_both"
+  ),
+  miss_prop_vals = c(0.30),
+  sigma_vals     = c(1.0),
+  rep_vals       = 1:5,
+
+  # --- reproducibility --------------------------------------------------
+  base_seed = 42L,
+  common_random_numbers = FALSE,
+  # FALSE: each parameter cell receives its own data seed.
+  # TRUE : cells within a replication share the same base data seed.
+
+  p     = 3L,
+  r     = 10L,
+  garch_alpha = 0,
+
+  K_thr = 0.2,  # fixed absolute threshold for the K_hat(t) detector
+
+  afem = list(
+    df_init = 10L,
+    lambda = 1e-4,
+    lambda_f = 0.3,
+    lambda_z = 1e-4,
+    h = 1.0,
+    delta_w = 3L,
+    fuse_thr = 0.1,
+    min_duration = 3L,
+    rho = 1.0,
+    max_admm = 100L,
+    tol_admm = 1e-4,
+    max_iter = 100L,
+    tol = 1e-4,
+    verbose = FALSE
+  ),
+
+  # --- output ------------------------------------------------------------
+  methods      = NULL,  # NULL means all methods in FITTERS
+  out_dir      = "result_grid_rep5",
+  save_partial = TRUE,
+  resume       = TRUE,
+  save_grid    = TRUE
+)
+
+if (!dir.exists(CFG$out_dir))
+  dir.create(CFG$out_dir, recursive = TRUE)
+
+FILE_METRICS <- file.path(CFG$out_dir, "grid_metrics.csv")
+FILE_KHAT    <- file.path(CFG$out_dir, "grid_khat.csv")
+FILE_SUMMARY <- file.path(CFG$out_dir, "grid_summary.csv")
+FILE_FAILURE <- file.path(CFG$out_dir, "grid_failures.csv")
+FILE_GRID    <- file.path(CFG$out_dir, "grid_definition.csv")
+FILE_CONFIG  <- file.path(CFG$out_dir, "grid_config.rds")
+FILE_MEASURES <- file.path(CFG$out_dir, "grid_measurements_long.csv")
+```
+
+## Alternative CONFIG (from run_grid_2_rep5_better_grid.R)
+
+```{r, eval=FALSE}
+# Set eval=TRUE on this chunk to run the 'better grid' sweep instead.
+CFG <- list(
+  # Core trajectory structures
+  traj_vals = c("separated", "merging", "crossing"),
+
+  # Subgroup complexity
+  K_vals = c(2L),
+
+  # Panel dimensions
+  m_vals = c(24L),
+  n_vals = c(100L, 200L),
+
+  # Dynamic class-switching intensity
+  ex_vals = c(0.00, 0.10),
+
+  # Missingness design
+  miss_vals = c("none", "MCAR"),
+  miss_prop_vals = c(0.00, 0.20),
+
+  # Noise levels
+  sigma_vals = c(0.75, 1.50),
+
+  # Monte Carlo replications
+  rep_vals = 1:5,
+
+  # Reproducibility and execution
+  base_seed = 20260721L,
+  common_random_numbers = TRUE,
+  resume = TRUE,
+  checkpoint_every = 10L,
+
+  # Run all registered methods
+  methods = NULL,
+  
+  out_dir = "result_grid"
+)
+```
+
+## 2.  DETECTOR + ADAPTER + EVAL  (identical to run_one_case.R)
+
+```{r}
+measure_K_gamma_fixed <- function(fit, dat, thr) {
+  K_true <- .effective_K_trajectory(dat)
+  gha <- fit$gamma_hat_arr
+  gh  <- fit$gamma_hat
+  use_full <- !is.null(gha) && length(dim(gha)) == 3L
+
+  M_ <- length(K_true)
+  bad <- function() list(K_hat_vec = rep(NA_integer_, M_), K_true = K_true,
+                         K_L1 = NA_real_, K_acc = NA_real_)
+  if (use_full) { if (anyNA(gha)) return(bad()) }
+  else          { if (is.null(gh) || anyNA(gh)) return(bad()) }
+
+  K_ <- if (use_full) dim(gha)[1L] else nrow(gh)
+  pairs <- combn(K_, 2, simplify = FALSE)
+
+  K_hat_vec <- vapply(seq_len(M_), function(tt) {
+    parent <- seq_len(K_)
+    find_root <- function(x) { while (parent[x] != x) x <- parent[x]; x }
+    for (pr in pairs) {
+      d <- if (use_full) sqrt(sum((gha[pr[1], tt, ] - gha[pr[2], tt, ])^2))
+      else          abs(gh[pr[1], tt] - gh[pr[2], tt])
+      if (is.finite(d) && d < thr) {
+        ra <- find_root(pr[1]); rb <- find_root(pr[2])
+        if (ra != rb) parent[rb] <- ra
+      }
+    }
+    length(unique(vapply(seq_len(K_), find_root, integer(1))))
+  }, integer(1))
+
+  list(K_hat_vec = K_hat_vec, K_true = K_true,
+       K_L1  = mean(abs(K_hat_vec - K_true), na.rm = TRUE),
+       K_acc = mean(K_hat_vec == K_true,     na.rm = TRUE))
+}
+
+.adapt_fit <- function(fit, dat, K_current) {
+  if (!is.null(fit$Gamma)) {
+    fit$gamma_hat_arr <- fit$Gamma
+    fit$gamma_hat     <- .collapse_traj(fit$Gamma)
+  }
+  if (is.null(fit$beta_hat_arr) && !is.null(fit$Gamma) &&
+      !is.null(fit$subject_group)) {
+    p  <- dim(fit$Gamma)[3L]
+    sg <- as.integer(fit$subject_group)
+    N_ <- dim(dat$X)[1L]
+    M_ <- dim(dat$X)[2L]
+    bha <- array(NA_real_, c(N_, M_, p))
+    for (i in seq_len(N_))
+      if (!is.na(sg[i]) && sg[i] >= 1L && sg[i] <= K_current)
+        bha[i, , ] <- fit$Gamma[sg[i], , ]
+    fit$beta_hat_arr <- bha
+  }
+  fit
+}
+```
+
+## measurement registry
+
+```{r}
+# ---- measurement registry -----------------------------------------------
+.MRG_FIELDS <- c(
+  "F1", "Recall", "FPR", "TP", "FP", "FN", "TN",
+  "K_L1", "K_L2", "K_acc", "K_under", "K_over",
+  "onset_bias", "onset_detected"
+)
+.MRG_PREFIXES <- c("Mrg_thr", "Mrg_hc", "Mrg_gap")
+.MRG_COLS <- unlist(lapply(.MRG_PREFIXES,
+                           function(x) paste(x, .MRG_FIELDS, sep = "_")),
+                    use.names = FALSE)
+
+# The selected fit-level measurements are declared here.  Adding a new
+# measurement usually requires only one new registry entry.
+.flatten_measurement <- function(x, prefix = NULL) {
+  if (is.null(x)) return(setNames(NA_real_, prefix %||% "value"))
+  if (is.atomic(x) && length(x) == 1L)
+    return(setNames(as.numeric(x), prefix %||% "value"))
+  if (is.atomic(x)) {
+    nm <- names(x)
+    if (is.null(nm)) nm <- paste0("v", seq_along(x))
+    return(setNames(as.numeric(x), paste(prefix, nm, sep = ".")))
+  }
+  if (is.list(x)) {
+    ans <- numeric(0)
+    for (nm in names(x)) {
+      z <- x[[nm]]
+      # Store scalar/list summaries in the long metric table. Time vectors are
+      # handled separately (e.g. K_hat/K_true) to avoid an excessively wide row.
+      if (is.atomic(z) && length(z) == 1L)
+        ans[paste(prefix, nm, sep = ".")] <- suppressWarnings(as.numeric(z))
+    }
+    if (!length(ans)) ans <- setNames(NA_real_, prefix %||% "value")
+    return(ans)
+  }
+  setNames(NA_real_, prefix %||% "value")
+}
+
+`%||%` <- function(x, y) if (is.null(x) || !length(x)) y else x
+
+.augment_detector_metrics <- function(ans, dat) {
+  if (is.null(ans) || !is.list(ans)) return(ans)
+
+  kh <- if (!is.null(ans$K_hat_vec))
+    measure_K_correct(ans$K_hat_vec, dat) else
+    list(pct_correct = NA_real_, MAE = NA_real_, RMSE = NA_real_,
+         pct_under = NA_real_, pct_over = NA_real_)
+
+  est_merge <- if (!is.null(ans$K_hat_vec)) {
+    K0 <- if (!is.null(dat$G)) {
+      if (length(dim(dat$G)) == 3L) dim(dat$G)[1L] else nrow(dat$G)
+    } else NA_integer_
+    if (is.finite(K0)) ans$K_hat_vec < K0 else NULL
+  } else NULL
+
+  onset <- if (!is.null(est_merge))
+    measure_merge_onset(est_merge, dat) else
+    list(bias = NA_real_, detected = NA)
+
+  ans$pct_K_correct <- kh$pct_correct
+  ans$K_MAE <- kh$MAE
+  ans$K_RMSE <- kh$RMSE
+  ans$pct_K_under <- kh$pct_under
+  ans$pct_K_over <- kh$pct_over
+  ans$onset_bias <- onset$bias
+  ans$onset_detected <- as.numeric(onset$detected)
+  ans
+}
+
+.measurement_registry <- function(thr) {
+  # Every top-level paper measurement is registered here. Helper functions
+  # .cluster_acc_t(), measure_K_correct(), and measure_merge_onset() are
+  # reached through their corresponding parent measurements/wrappers.
+  list(
+    # Scope 1: estimation error
+    beta_RMSE = function(fit, dat, ctx)
+      measure_beta_RMSE(fit, dat),
+    gamma_RMSE = function(fit, dat, ctx)
+      ctx$gamma_alignment$rmse,
+    gamma_sup = function(fit, dat, ctx)
+      measure_gamma_sup(fit, dat),
+    alpha_err = function(fit, dat, ctx)
+      measure_alpha_err(fit, dat),
+    oracle_beta = function(fit, dat, ctx) {
+      oracle_fit <- fit_oracle(dat)
+      oracle_rmse <- if (is.null(oracle_fit)) NA_real_ else
+        measure_beta_RMSE(oracle_fit, dat)
+      method_rmse <- measure_beta_RMSE(fit, dat)
+      list(
+        oracle_RMSE = oracle_rmse,
+        RMSE_ratio = if (is.finite(oracle_rmse) && oracle_rmse > 0)
+          method_rmse / oracle_rmse else NA_real_
+      )
+    },
+
+    # Scope 2: subgroup recovery
+    ari_t_km = function(fit, dat, ctx)
+      measure_ari_t(fit, dat, method = "km", return_vec = FALSE),
+    ari_t_hc = function(fit, dat, ctx)
+      measure_ari_t(fit, dat, method = "hc", return_vec = FALSE),
+    sil_ratio = function(fit, dat, ctx)
+      measure_sil_ratio(fit, dat),
+    grp_acc = function(fit, dat, ctx)
+      measure_grp_acc(fit, ctx$gamma_alignment$perm, dat),
+    beta_classif_km = function(fit, dat, ctx)
+      measure_beta_classif(fit, dat, method = "km"),
+    beta_classif_hc = function(fit, dat, ctx)
+      measure_beta_classif(fit, dat, method = "hc"),
+
+    # Scope 3: K(t), merge classification, and merge onset
+    merge_gamma_thr = function(fit, dat, ctx)
+      .augment_detector_metrics(measure_merge_gamma_thr(fit, dat), dat),
+    merge_hc_beta = function(fit, dat, ctx)
+      .augment_detector_metrics(measure_merge_hc_beta(fit, dat), dat),
+    merge_gap_beta = function(fit, dat, ctx)
+      .augment_detector_metrics(measure_merge_gap_beta(fit, dat), dat)
+  )
+}
+
+.eval_measurements <- function(fit, dat, design, method, thr) {
+  registry <- .measurement_registry(thr)
+  ctx <- new.env(parent = emptyenv())
+
+  # Compute the gamma alignment once and reuse it for gamma RMSE and M2.
+  ctx$gamma_alignment <- tryCatch(
+    measure_gamma_RMSE(fit, dat, return_perm = TRUE),
+    error = function(e) list(rmse = NA_real_, perm = seq_len(design$K))
+  )
+  if (is.null(ctx$gamma_alignment$perm) ||
+      length(ctx$gamma_alignment$perm) != design$K)
+    ctx$gamma_alignment$perm <- seq_len(design$K)
+
+  raw <- list()
+  errors <- list()
+
+  for (nm in names(registry)) {
+    ans <- tryCatch(registry[[nm]](fit, dat, ctx), error = function(e) {
+      errors[[nm]] <<- conditionMessage(e)
+      NULL
+    })
+    raw[[nm]] <- ans
+  }
+
+  rows <- list()
+  for (nm in names(raw)) {
+    vals <- .flatten_measurement(raw[[nm]], nm)
+    rows[[length(rows) + 1L]] <- data.frame(
+      case_id = design$case_id, rep = design$rep, method = method,
+      traj_type = design$traj_type, K = design$K, m = design$m, n = design$n,
+      exchange = design$exchange, miss_mech = design$miss_mech,
+      miss_prop = design$miss_prop, sigma = design$sigma,
+      measurement = names(vals), value = as.numeric(vals),
+      measurement_status = if (nm %in% names(errors)) "failed" else "ok",
+      stringsAsFactors = FALSE
+    )
+  }
+  long <- .bind_rows_safe(rows)
+  list(raw = raw, long = long, errors = errors, perm = ctx$gamma_alignment$perm)
+}
+
+eval_one <- function(fit, dat, method, design, thr) {
+  fit <- .adapt_fit(fit, dat, design$K)
+  ev <- .eval_measurements(fit, dat, design, method, thr)
+  raw <- ev$raw
+
+  scalar <- function(x, default = NA_real_) {
+    if (is.null(x) || !length(x)) return(default)
+    suppressWarnings(as.numeric(x)[1L])
+  }
+  field <- function(x, nm, default = NA_real_) {
+    if (is.list(x) && !is.null(x[[nm]])) scalar(x[[nm]], default) else default
+  }
+
+  mg1 <- raw$merge_gamma_thr
+  mg2 <- raw$merge_hc_beta
+  mg3 <- raw$merge_gap_beta
+
+  # Backward-compatible wide row plus the newly added measurements.
+  metrics <- data.frame(
+    case_id = design$case_id, rep = design$rep, method = method,
+    traj_type = design$traj_type, K = design$K, m = design$m, n = design$n,
+    exchange = design$exchange, miss_mech = design$miss_mech,
+    miss_prop = design$miss_prop, sigma = design$sigma,
+    data_seed = design$data_seed, miss_seed = design$miss_seed, status = "ok",
+    gamma_RMSE = scalar(raw$gamma_RMSE),
+    beta_RMSE = scalar(raw$beta_RMSE),
+    gamma_sup = scalar(raw$gamma_sup),
+    alpha_err = scalar(raw$alpha_err),
+    oracle_beta_RMSE = field(raw$oracle_beta, "oracle_RMSE"),
+    oracle_RMSE_ratio = field(raw$oracle_beta, "RMSE_ratio"),
+    ari_km = scalar(raw$ari_t_km),
+    ari_hc = scalar(raw$ari_t_hc),
+    sil_ratio = scalar(raw$sil_ratio),
+    grp_acc = scalar(raw$grp_acc),
+    km_acc = scalar(raw$beta_classif_km),
+    hc_acc = scalar(raw$beta_classif_hc),
+    K_L1 = field(mg1, "K_MAE", field(mg1, "L1")),
+    K_L2 = field(mg1, "K_RMSE", field(mg1, "L2")),
+    K_acc = field(mg1, "pct_K_correct"),
+    K_under = field(mg1, "pct_K_under"),
+    K_over = field(mg1, "pct_K_over"),
+    merge_onset_bias = field(mg1, "onset_bias"),
+    merge_onset_detected = field(mg1, "onset_detected"),
+    Mrg_thr_F1 = field(mg1, "F1"), Mrg_thr_Recall = field(mg1, "Recall"),
+    Mrg_thr_FPR = field(mg1, "FPR"),
+    Mrg_thr_TP = field(mg1, "TP"), Mrg_thr_FP = field(mg1, "FP"),
+    Mrg_thr_FN = field(mg1, "FN"), Mrg_thr_TN = field(mg1, "TN"),
+    Mrg_thr_K_L1 = field(mg1, "K_MAE", field(mg1, "L1")),
+    Mrg_thr_K_L2 = field(mg1, "K_RMSE", field(mg1, "L2")),
+    Mrg_thr_K_acc = field(mg1, "pct_K_correct"),
+    Mrg_thr_K_under = field(mg1, "pct_K_under"),
+    Mrg_thr_K_over = field(mg1, "pct_K_over"),
+    Mrg_thr_onset_bias = field(mg1, "onset_bias"),
+    Mrg_thr_onset_detected = field(mg1, "onset_detected"),
+    Mrg_hc_F1 = field(mg2, "F1"), Mrg_hc_Recall = field(mg2, "Recall"),
+    Mrg_hc_FPR = field(mg2, "FPR"),
+    Mrg_hc_TP = field(mg2, "TP"), Mrg_hc_FP = field(mg2, "FP"),
+    Mrg_hc_FN = field(mg2, "FN"), Mrg_hc_TN = field(mg2, "TN"),
+    Mrg_hc_K_L1 = field(mg2, "K_MAE", field(mg2, "L1")),
+    Mrg_hc_K_L2 = field(mg2, "K_RMSE", field(mg2, "L2")),
+    Mrg_hc_K_acc = field(mg2, "pct_K_correct"),
+    Mrg_hc_K_under = field(mg2, "pct_K_under"),
+    Mrg_hc_K_over = field(mg2, "pct_K_over"),
+    Mrg_hc_onset_bias = field(mg2, "onset_bias"),
+    Mrg_hc_onset_detected = field(mg2, "onset_detected"),
+    Mrg_gap_F1 = field(mg3, "F1"), Mrg_gap_Recall = field(mg3, "Recall"),
+    Mrg_gap_FPR = field(mg3, "FPR"),
+    Mrg_gap_TP = field(mg3, "TP"), Mrg_gap_FP = field(mg3, "FP"),
+    Mrg_gap_FN = field(mg3, "FN"), Mrg_gap_TN = field(mg3, "TN"),
+    Mrg_gap_K_L1 = field(mg3, "K_MAE", field(mg3, "L1")),
+    Mrg_gap_K_L2 = field(mg3, "K_RMSE", field(mg3, "L2")),
+    Mrg_gap_K_acc = field(mg3, "pct_K_correct"),
+    Mrg_gap_K_under = field(mg3, "pct_K_under"),
+    Mrg_gap_K_over = field(mg3, "pct_K_over"),
+    Mrg_gap_onset_bias = field(mg3, "onset_bias"),
+    Mrg_gap_onset_detected = field(mg3, "onset_detected"),
+    time_sec = if (!is.null(fit$time_sec)) as.numeric(fit$time_sec) else NA_real_,
+    stringsAsFactors = FALSE
+  )
+
+  khat <- NULL
+  if (is.list(mg1) && !is.null(mg1$K_hat_vec)) {
+    K_true_vec <- if (exists(".effective_K_trajectory", mode = "function"))
+      .effective_K_trajectory(dat) else rep(NA_integer_, length(mg1$K_hat_vec))
+    khat <- data.frame(
+      case_id = design$case_id, rep = design$rep, method = method,
+      traj_type = design$traj_type, K = design$K, m = design$m, n = design$n,
+      exchange = design$exchange, miss_mech = design$miss_mech,
+      miss_prop = design$miss_prop, sigma = design$sigma,
+      t_idx = seq_along(mg1$K_hat_vec), K_true = K_true_vec,
+      K_hat = mg1$K_hat_vec, stringsAsFactors = FALSE
+    )
+  }
+
+  list(metrics = metrics, measurements = ev$long, khat = khat,
+       measurement_errors = ev$errors, fit = fit)
+}
+
+# helper: one NA metrics row with the full schema (fit or eval failure)
+.na_metrics_row <- function(design, meth, status,
+                            time_sec = NA_real_) {
+  do.call(data.frame, c(
+    list(case_id = design$case_id, rep = design$rep, method = meth,
+         traj_type = design$traj_type, K = design$K,
+         m = design$m, n = design$n, exchange = design$exchange,
+         miss_mech = design$miss_mech, miss_prop = design$miss_prop,
+         sigma = design$sigma, data_seed = design$data_seed,
+         miss_seed = design$miss_seed, status = status,
+         gamma_RMSE = NA_real_, beta_RMSE = NA_real_,
+         gamma_sup = NA_real_, alpha_err = NA_real_,
+         oracle_beta_RMSE = NA_real_, oracle_RMSE_ratio = NA_real_,
+         ari_km = NA_real_, ari_hc = NA_real_, sil_ratio = NA_real_,
+         grp_acc = NA_real_, km_acc = NA_real_, hc_acc = NA_real_,
+         K_L1 = NA_real_, K_L2 = NA_real_, K_acc = NA_real_,
+         K_under = NA_real_, K_over = NA_real_,
+         merge_onset_bias = NA_real_,
+         merge_onset_detected = NA_real_),
+    setNames(as.list(rep(NA_real_, length(.MRG_COLS))), .MRG_COLS),
+    list(time_sec = as.numeric(time_sec),
+         stringsAsFactors = FALSE)))
+}
+
+.safe_mean <- function(x) {
+  x <- as.numeric(x)
+  if (!any(is.finite(x))) return(NA_real_)
+  mean(x, na.rm = TRUE)
+}
+
+.bind_rows_safe <- function(x) {
+  # Robust row binding for:
+  #   1) successful and failed metric rows with different schemas,
+  #   2) resumed CSV files produced by an older script version,
+  #   3) optional measurement/K-hat/failure outputs.
+  if (!length(x)) return(NULL)
+
+  x <- Filter(function(z) !is.null(z) && NROW(z) > 0L, x)
+  if (!length(x)) return(NULL)
+
+  x <- lapply(x, function(z) {
+    if (!is.data.frame(z))
+      z <- as.data.frame(z, stringsAsFactors = FALSE)
+    rownames(z) <- NULL
+    z
+  })
+
+  all_names <- unique(unlist(lapply(x, names), use.names = FALSE))
+
+  x <- lapply(x, function(z) {
+    missing_names <- setdiff(all_names, names(z))
+    if (length(missing_names)) {
+      for (nm in missing_names) z[[nm]] <- NA
+    }
+    z <- z[, all_names, drop = FALSE]
+    z
+  })
+
+  out <- do.call(rbind, x)
+  rownames(out) <- NULL
+  out
+}
+
+.write_checkpoints <- function(metrics, measurements, khat, failures) {
+  met <- .bind_rows_safe(metrics)
+  mea <- .bind_rows_safe(measurements)
+  kha <- .bind_rows_safe(khat)
+  fai <- .bind_rows_safe(failures)
+  if (!is.null(met)) write.csv(met, FILE_METRICS, row.names = FALSE)
+  if (!is.null(mea)) write.csv(mea, FILE_MEASURES, row.names = FALSE)
+  if (!is.null(kha)) write.csv(kha, FILE_KHAT, row.names = FALSE)
+  if (!is.null(fai)) write.csv(fai, FILE_FAILURE, row.names = FALSE)
+}
+```
+
+## 3.  FITTERS  (identical to run_one_case.R; K and M read from globals set per cell below)
+
+```{r}
+FITTERS <- list(
+  `AFEM` = function(dat, K_current, M_current)
+    do.call(adaptive_fusion_em,
+            c(list(Y = dat$Y, X = dat$X, Z = dat$Z, K = K_current),
+              CFG$afem)),
+  `MoR ST` = function(dat, K_current, M_current)
+    fit_flexmix(dat$Y, dat$X, dat$Z, K = K_current, df = 6L, n_start = 3L),
+  `MoR TC` = function(dat, K_current, M_current)
+    align_timewise_gamma(
+      fit_flex_timewise(dat$Y, dat$X, dat$Z, K = K_current), dat),
+  `IC+Clust.` = function(dat, K_current, M_current)
+    fit_indiv_spline(dat$Y, dat$X, dat$Z, K = K_current, df = 6L),
+  `RIC+Clust.` = function(dat, K_current, M_current)
+    fit_regional_spline(dat$Y, dat$X, dat$Z, K = K_current, df = 6L),
+  `IV+Clust.` = function(dat, K_current, M_current)
+    fit_indiv_spline_fv(dat$Y, dat$X, dat$Z, K = K_current, df = 6L),
+  `RIV+Clust.` = function(dat, K_current, M_current)
+    fit_regional_spline_fv(dat$Y, dat$X, dat$Z, K = K_current, df = 6L),
+  `FR ST` = function(dat, K_current, M_current)
+    fit_het_reg_l1(dat$Y, dat$X, dat$Z, K = K_current, lambda_r = 0.5),
+  `KernelPilot` = function(dat, K_current, M_current)
+    fit_kernel_pilot(dat$Y, dat$X, dat$Z, K = K_current,
+                     h = 0.25, lambda_r = 1e-3),
+  `RollWin` = function(dat, K_current, M_current)
+    fit_rolling_window(dat$Y, dat$X, dat$Z, K = K_current,
+                       w = max(3L, round(M_current / 8)), side = "centered")
+)
+
+if (!is.null(CFG$methods)) {
+  unknown <- setdiff(CFG$methods, names(FITTERS))
+  if (length(unknown))
+    stop("Unknown method(s): ", paste(unknown, collapse = ", "))
+  FITTERS <- FITTERS[CFG$methods]
+}
+```
+
+## 4.  GRID + SWEEP LOOP
+
+```{r}
+GRID <- expand.grid(
+  traj_type = CFG$traj_vals,
+  K = CFG$K_vals,
+  m = CFG$m_vals,
+  n = CFG$n_vals,
+  exchange = CFG$ex_vals,
+  miss_mech = CFG$miss_vals,
+  miss_prop = CFG$miss_prop_vals,
+  sigma = CFG$sigma_vals,
+  rep = CFG$rep_vals,
+  KEEP.OUT.ATTRS = FALSE,
+  stringsAsFactors = FALSE
+)
+
+GRID <- GRID[
+  order(GRID$traj_type, GRID$K, GRID$m, GRID$n, GRID$exchange,
+        match(GRID$miss_mech, CFG$miss_vals), GRID$miss_prop,
+        GRID$sigma, GRID$rep),
+  , drop = FALSE
+]
+
+# The "none" mechanism always has zero effective missingness.
+GRID$miss_prop[GRID$miss_mech == "none"] <- 0
+
+cell_index <- interaction(
+  GRID$traj_type, GRID$K, GRID$m, GRID$n, GRID$exchange,
+  GRID$miss_mech, GRID$miss_prop, GRID$sigma,
+  drop = TRUE, lex.order = TRUE
+)
+GRID$cell_index <- as.integer(cell_index)
+
+if (isTRUE(CFG$common_random_numbers)) {
+  GRID$data_seed <- CFG$base_seed + GRID$rep
+} else {
+  GRID$data_seed <- CFG$base_seed + 100000L * GRID$rep + GRID$cell_index
+}
+GRID$miss_seed <- CFG$base_seed + 200000L * GRID$rep + GRID$cell_index
+
+GRID$case_id <- sprintf(
+  "%s_K%d_m%d_n%d_ex%s_%s_mp%s_sig%s_r%03d",
+  GRID$traj_type, GRID$K, GRID$m, GRID$n,
+  format(GRID$exchange, trim = TRUE, scientific = FALSE),
+  GRID$miss_mech,
+  format(GRID$miss_prop, trim = TRUE, scientific = FALSE),
+  format(GRID$sigma, trim = TRUE, scientific = FALSE),
+  GRID$rep
+)
+
+if (CFG$save_grid) {
+  write.csv(GRID, FILE_GRID, row.names = FALSE)
+  saveRDS(CFG, FILE_CONFIG)
+}
+
+# Resume from existing output.
+RES_METRICS <- list()
+RES_MEASUREMENTS <- list()
+RES_KHAT <- list()
+RES_FAILURES <- list()
+completed_keys <- character(0)
+
+if (isTRUE(CFG$resume) && file.exists(FILE_METRICS)) {
+  old_metrics <- tryCatch(read.csv(FILE_METRICS, stringsAsFactors = FALSE),
+                          error = function(e) NULL)
+  if (!is.null(old_metrics) && nrow(old_metrics)) {
+    # Older checkpoints may not contain the expanded metric suite or status.
+    # .bind_rows_safe() harmonizes columns at collection time.
+    if (!"status" %in% names(old_metrics))
+      old_metrics$status <- "legacy"
+    RES_METRICS[[1L]] <- old_metrics
+    completed_keys <- unique(paste(old_metrics$case_id, old_metrics$method,
+                                   sep = "||"))
+  }
+}
+if (isTRUE(CFG$resume) && file.exists(FILE_MEASURES)) {
+  old_measures <- tryCatch(read.csv(FILE_MEASURES, stringsAsFactors = FALSE),
+                           error = function(e) NULL)
+  if (!is.null(old_measures) && nrow(old_measures)) RES_MEASUREMENTS[[1L]] <- old_measures
+}
+if (isTRUE(CFG$resume) && file.exists(FILE_KHAT)) {
+  old_khat <- tryCatch(read.csv(FILE_KHAT, stringsAsFactors = FALSE),
+                       error = function(e) NULL)
+  if (!is.null(old_khat) && nrow(old_khat)) RES_KHAT[[1L]] <- old_khat
+}
+if (isTRUE(CFG$resume) && file.exists(FILE_FAILURE)) {
+  old_fail <- tryCatch(read.csv(FILE_FAILURE, stringsAsFactors = FALSE),
+                       error = function(e) NULL)
+  if (!is.null(old_fail) && nrow(old_fail)) RES_FAILURES[[1L]] <- old_fail
+}
+
+cat(sprintf(
+  "\n=== GRID SWEEP: %d generated datasets x %d methods = %d fits ===\n",
+  nrow(GRID), length(FITTERS), nrow(GRID) * length(FITTERS)
+))
+
+t_sweep <- proc.time()["elapsed"]
+
+for (g in seq_len(nrow(GRID))) {
+  design <- as.list(GRID[g, , drop = FALSE])
+  pending_methods <- names(FITTERS)[
+    !paste(design$case_id, names(FITTERS), sep = "||") %in% completed_keys
+  ]
+  if (!length(pending_methods)) next
+
+  cat(sprintf(
+    "\n[%d/%d] %s | pending methods: %d\n",
+    g, nrow(GRID), design$case_id, length(pending_methods)
+  ))
+
+  dat <- tryCatch(
+    simulate_data(
+      n = design$n, m = design$m, K = design$K,
+      p = CFG$p, r = CFG$r, sigma = design$sigma,
+      traj_type = design$traj_type,
+      garch_alpha = CFG$garch_alpha,
+      change_prob = design$exchange,
+      seed = design$data_seed
+    ),
+    error = function(e) {
+      RES_FAILURES[[length(RES_FAILURES) + 1L]] <<- data.frame(
+        case_id = design$case_id, rep = design$rep,
+        method = NA_character_, stage = "simulation",
+        message = conditionMessage(e), stringsAsFactors = FALSE
+      )
+      NULL
+    }
+  )
+
+  if (is.null(dat)) {
+    for (meth in pending_methods) {
+      RES_METRICS[[length(RES_METRICS) + 1L]] <-
+        .na_metrics_row(design, meth, "data_failed")
+      completed_keys <- c(completed_keys,
+                          paste(design$case_id, meth, sep = "||"))
+    }
+    if (CFG$save_partial)
+      .write_checkpoints(RES_METRICS, RES_MEASUREMENTS, RES_KHAT, RES_FAILURES)
+    next
+  }
+
+  if (design$miss_mech != "none" && design$miss_prop > 0) {
+    dat <- tryCatch(
+      inject_missing(
+        dat,
+        miss_mech = design$miss_mech,
+        miss_prop = design$miss_prop,
+        seed = design$miss_seed
+      ),
+      error = function(e) {
+        RES_FAILURES[[length(RES_FAILURES) + 1L]] <<- data.frame(
+          case_id = design$case_id, rep = design$rep,
+          method = NA_character_, stage = "missingness",
+          message = conditionMessage(e), stringsAsFactors = FALSE
+        )
+        NULL
+      }
+    )
+  }
+
+  if (is.null(dat)) {
+    for (meth in pending_methods) {
+      RES_METRICS[[length(RES_METRICS) + 1L]] <-
+        .na_metrics_row(design, meth, "data_failed")
+      completed_keys <- c(completed_keys,
+                          paste(design$case_id, meth, sep = "||"))
+    }
+    if (CFG$save_partial)
+      .write_checkpoints(RES_METRICS, RES_MEASUREMENTS, RES_KHAT, RES_FAILURES)
+    next
+  }
+
+  snr_txt <- if (!is.null(dat$snr) && is.finite(dat$snr))
+    sprintf("%.3f", dat$snr) else "NA"
+  cat(sprintf("  SNR=%s | observed fraction=%.3f\n",
+              snr_txt, mean(!is.na(dat$Y))))
+
+  # Compatibility globals for legacy evaluation functions only.
+  K <<- design$K
+  N <<- design$n
+  M <<- design$m
+
+  for (meth in pending_methods) {
+    fit_error <- NULL
+    t_fit <- system.time(
+      fit <- tryCatch(
+        FITTERS[[meth]](dat, design$K, design$m),
+        error = function(e) {
+          fit_error <<- conditionMessage(e)
+          NULL
+        }
+      )
+    )[["elapsed"]]
+
+    if (is.null(fit)) {
+      RES_METRICS[[length(RES_METRICS) + 1L]] <-
+        .na_metrics_row(design, meth, "fit_failed", t_fit)
+      RES_FAILURES[[length(RES_FAILURES) + 1L]] <- data.frame(
+        case_id = design$case_id, rep = design$rep,
+        method = meth, stage = "fit", message = fit_error,
+        stringsAsFactors = FALSE
+      )
+      completed_keys <- c(completed_keys,
+                          paste(design$case_id, meth, sep = "||"))
+      next
+    }
+
+    if (is.null(fit$time_sec)) fit$time_sec <- as.numeric(t_fit)
+
+    eval_error <- NULL
+    out <- tryCatch(
+      eval_one(fit, dat, meth, design, thr = CFG$K_thr),
+      error = function(e) {
+        eval_error <<- conditionMessage(e)
+        NULL
+      }
+    )
+
+    if (is.null(out)) {
+      RES_METRICS[[length(RES_METRICS) + 1L]] <-
+        .na_metrics_row(design, meth, "eval_failed", fit$time_sec)
+      RES_FAILURES[[length(RES_FAILURES) + 1L]] <- data.frame(
+        case_id = design$case_id, rep = design$rep,
+        method = meth, stage = "evaluation", message = eval_error,
+        stringsAsFactors = FALSE
+      )
+    } else {
+      RES_METRICS[[length(RES_METRICS) + 1L]] <- out$metrics
+      if (!is.null(out$measurements))
+        RES_MEASUREMENTS[[length(RES_MEASUREMENTS) + 1L]] <- out$measurements
+      if (length(out$measurement_errors)) {
+        for (mn in names(out$measurement_errors))
+          RES_FAILURES[[length(RES_FAILURES) + 1L]] <- data.frame(
+            case_id = design$case_id, rep = design$rep, method = meth,
+            stage = paste0("measurement:", mn),
+            message = out$measurement_errors[[mn]], stringsAsFactors = FALSE)
+      }
+      if (!is.null(out$khat))
+        RES_KHAT[[length(RES_KHAT) + 1L]] <- out$khat
+
+      cat(sprintf(
+        "  %-12s gRMSE=%6.3f bRMSE=%6.3f grp=%.3f K_acc=%.3f status=ok (%.1fs)\n",
+        meth, out$metrics$gamma_RMSE, out$metrics$beta_RMSE,
+        out$metrics$grp_acc, out$metrics$K_acc,
+        out$metrics$time_sec
+      ))
+    }
+
+    completed_keys <- c(completed_keys,
+                        paste(design$case_id, meth, sep = "||"))
+  }
+
+  if (CFG$save_partial)
+    .write_checkpoints(RES_METRICS, RES_MEASUREMENTS, RES_KHAT, RES_FAILURES)
+}
+```
+
+## 5.  COLLECT + SUMMARISE
+
+```{r}
+results <- .bind_rows_safe(RES_METRICS)
+measurements_df <- .bind_rows_safe(RES_MEASUREMENTS)
+khat_df <- .bind_rows_safe(RES_KHAT)
+failure_df <- .bind_rows_safe(RES_FAILURES)
+
+if (is.null(results) || !nrow(results))
+  stop("No metric rows were produced.")
+
+write.csv(results, FILE_METRICS, row.names = FALSE)
+if (!is.null(measurements_df)) write.csv(measurements_df, FILE_MEASURES, row.names = FALSE)
+if (!is.null(khat_df)) write.csv(khat_df, FILE_KHAT, row.names = FALSE)
+if (!is.null(failure_df)) write.csv(failure_df, FILE_FAILURE, row.names = FALSE)
+
+MCOLS <- c(
+  "gamma_RMSE", "beta_RMSE", "gamma_sup", "alpha_err",
+  "oracle_beta_RMSE", "oracle_RMSE_ratio",
+  "ari_km", "ari_hc", "sil_ratio", "grp_acc", "km_acc", "hc_acc",
+  "K_L1", "K_L2", "K_acc", "K_under", "K_over",
+  "merge_onset_bias", "merge_onset_detected", .MRG_COLS, "time_sec"
+)
+
+GROUP_COLS <- c(
+  "traj_type", "K", "m", "n", "exchange",
+  "miss_mech", "miss_prop", "sigma", "method"
+)
+
+split_key <- interaction(results[GROUP_COLS], drop = TRUE, lex.order = TRUE)
+summary_df <- do.call(rbind, lapply(split(results, split_key), function(d) {
+  out <- d[1L, GROUP_COLS, drop = FALSE]
+  for (cn in MCOLS) out[[cn]] <- .safe_mean(d[[cn]])
+  out$n_ok <- sum(d$status == "ok")
+  out$n_failed <- sum(d$status != "ok")
+  out$n_rep <- nrow(d)
+  out
+}))
+rownames(summary_df) <- NULL
+
+summary_df <- summary_df[
+  order(summary_df$traj_type, summary_df$K, summary_df$m,
+        summary_df$n, summary_df$exchange,
+        match(summary_df$miss_mech, CFG$miss_vals),
+        summary_df$miss_prop, summary_df$sigma,
+        summary_df$gamma_RMSE),
+  , drop = FALSE
+]
+write.csv(summary_df, FILE_SUMMARY, row.names = FALSE)
+
+cat(sprintf(
+  "\n=== SWEEP DONE in %.1f min ===\n",
+  (proc.time()[["elapsed"]] - t_sweep) / 60
+))
+cat(sprintf("  grid     : %s\n", FILE_GRID))
+cat(sprintf("  metrics  : %s\n", FILE_METRICS))
+cat(sprintf("  measures : %s\n", FILE_MEASURES))
+cat(sprintf("  summary  : %s\n", FILE_SUMMARY))
+if (!is.null(khat_df)) cat(sprintf("  khat     : %s\n", FILE_KHAT))
+if (!is.null(failure_df)) cat(sprintf("  failures : %s\n", FILE_FAILURE))
+
+# Compact grand ranking using successful runs only.
+ok_results <- results[results$status == "ok", , drop = FALSE]
+if (nrow(ok_results)) {
+  grand <- do.call(rbind, lapply(split(ok_results, ok_results$method), function(d) {
+    out <- data.frame(method = d$method[1L], stringsAsFactors = FALSE)
+    for (cn in MCOLS) out[[cn]] <- .safe_mean(d[[cn]])
+    out$runs_ok <- nrow(d)
+    out
+  }))
+  grand <- grand[order(grand$gamma_RMSE), , drop = FALSE]
+  cat("\n=== GRAND MEANS OVER SUCCESSFUL RUNS ===\n")
+  print(
+    grand[, c("method", "gamma_RMSE", "beta_RMSE", "grp_acc",
+              "K_acc", "alpha_err", "time_sec", "runs_ok")],
+    row.names = FALSE, digits = 3
+  )
+}
+```

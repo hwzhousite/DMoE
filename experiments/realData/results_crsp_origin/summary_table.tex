@@ -1,0 +1,19 @@
+\begin{table}[ht!]
+\centering
+\begin{tabular}{lccccc|ccccc}
+\toprule
+& \multicolumn{5}{c|}{Equal-Weighted} & \multicolumn{5}{c}{Value-Weighted} \\
+\cmidrule(lr){2-6} \cmidrule(lr){7-11}
+Strategy & Low & High & H-L & Vol & SR & Low & High & H-L & Vol & SR \\
+\midrule
+Homogeneous & 0.26 & 2.22 & 1.95 & 5.77 & 1.17 & 0.74 & 1.44 & 0.69 & 6.31 & 0.38 \\
+Seg-Spline & 0.40 & 2.59 & 2.19 & 4.28 & 1.77 & 0.38 & 1.23 & 0.84 & 6.01 & 0.49 \\
+Seg-Spline-Merge & 1.00 & 2.62 & 1.62 & 7.05 & 0.80 & 0.93 & 1.20 & 0.27 & 6.14 & 0.15 \\
+FlexTimewise & 0.88 & 2.22 & 1.33 & 6.53 & 0.71 & 0.91 & 0.89 & -0.02 & 5.11 & -0.01 \\
+Indiv-Spline & 1.04 & 1.83 & 0.79 & 4.71 & 0.58 & 0.91 & 1.01 & 0.10 & 3.44 & 0.10 \\
+Indiv-Spline-FV & 0.99 & 1.83 & 0.84 & 4.89 & 0.59 & 0.93 & 1.06 & 0.13 & 3.17 & 0.14 \\
+AFEM & 1.45 & 1.29 & -0.16 & 5.01 & -0.11 & 1.12 & 0.89 & -0.22 & 5.88 & -0.13 \\
+\bottomrule
+\end{tabular}
+\caption{Decile-portfolio performance by beta-estimation strategy.}
+\end{table}

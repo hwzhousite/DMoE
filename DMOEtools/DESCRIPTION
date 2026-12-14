@@ -1,0 +1,31 @@
+Package: DMOEtools
+Type: Package
+Title: Baselines, Real-Data Estimators and Helpers for 'DMOE'
+Version: 0.1.0
+Authors@R: person("Haowen", "Zhou", role = c("aut", "cre"),
+                  email = "haowen@example.invalid")
+Description: Companion code for the 'DMOE' package: the simulation
+    baselines (FlexMix, time-wise FlexMix, individual / regional spline
+    clustering, heterogeneous regression with L1 fusion, kernel pilot,
+    rolling window, PAGFL, HMM regression, grouped fixed effects), the
+    real-data estimators for the CRSP backtest, and helpers to load the
+    '.Rmd' files of the experiment scripts.
+License: file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1)
+Imports:
+    DMOE,
+    splines,
+    stats,
+    utils,
+    methods,
+    flexmix,
+    clue
+Suggests:
+    PAGFL,
+    mclust,
+    depmixS4,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Roxygen: list(markdown = FALSE)
+RoxygenNote: 7.3.1

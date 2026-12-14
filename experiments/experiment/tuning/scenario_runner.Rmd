@@ -1,0 +1,309 @@
+---
+title: "Scenario runner: shared code for the trajectory / exchange-rate experiments"
+output:
+  pdf_document:
+    toc: true
+---
+
+**2026-12-10: no longer used by the case files.** The case Rmds in
+`experiment/scenarios/` are now self-contained. This runner is kept because
+`tune_afem.R` (AFEM tuning) uses `run_scenario()`; run it from `experiment/tuning/`.
+
+- Data come from `simulate_data()` in `../grid/data_simulation.Rmd`.
+  Group switching is turned on with `class_change = TRUE`: from period
+  `change_time` (default m/2) onward, every unit switches to another group
+  with probability `exchange` per period.
+- Algorithms come from the `DMOE` (AFEM) and `DMOEtools` (baselines) packages: AFEM plus the same nine baselines as
+  the July21 grid, with the same tuning).
+- Metrics come from `../grid/evaluation.Rmd`.
+
+```{r runner-setup}
+suppressPackageStartupMessages({
+  library(splines); library(flexmix); library(mclust); library(clue)
+  library(ggplot2)
+})
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+GRID_DIR <- normalizePath(file.path("..", "grid"))   # experiment/grid
+if (!exists("simulate_data"))   source_rmd(file.path(GRID_DIR, "data_simulation.Rmd"))
+if (!exists("measure_ari_t"))   source_rmd(file.path(GRID_DIR, "evaluation.Rmd"))
+```
+
+## Methods
+
+The AFEM tuning and the first nine baseline calls are the ones in
+`weekly/2026July21/run_grid_2_full_metric_suite_rep5_cfg.R`. Two baselines
+were added from the literature review:
+
+- **PAGFL** (`PAGFL::fuse_time`, Haimerl, Smeekes & Wilms 2025): fused
+  B-spline coefficients with a latent, time-invariant group structure; the
+  lambda is the grid value whose number of groups is closest to the true K.
+- **HMM-Reg** (`depmixS4`, Visser & Speekenbrink 2010): K-state hidden Markov
+  model of spline regressions; units may switch groups over time.
+
+```{r runner-methods}
+SCEN_AFEM_CFG <- list(
+  df_init = 10L, lambda = 1e-4, lambda_f = 0.3, lambda_z = 1e-4, h = 1.0,
+  delta_w = 3L, fuse_thr = 0.1, min_duration = 3L, rho = 1.0,
+  max_admm = 100L, tol_admm = 1e-4, max_iter = 100L, tol = 1e-4,
+  verbose = FALSE
+)
+
+scenario_fitters <- function(K, m) list(
+  `AFEM` = function(dat)
+    do.call(adaptive_fusion_em,
+            c(list(Y = dat$Y, X = dat$X, Z = dat$Z, K = K), SCEN_AFEM_CFG)),
+  `MoR ST` = function(dat)
+    fit_flexmix(dat$Y, dat$X, dat$Z, K = K, df = 6L, n_start = 3L),
+  `MoR TC` = function(dat)
+    align_timewise_gamma(fit_flex_timewise(dat$Y, dat$X, dat$Z, K = K), dat),
+  `IC+Clust.` = function(dat)
+    fit_indiv_spline(dat$Y, dat$X, dat$Z, K = K, df = 6L),
+  `RIC+Clust.` = function(dat)
+    fit_regional_spline(dat$Y, dat$X, dat$Z, K = K, df = 6L),
+  `IV+Clust.` = function(dat)
+    fit_indiv_spline_fv(dat$Y, dat$X, dat$Z, K = K, df = 6L),
+  `RIV+Clust.` = function(dat)
+    fit_regional_spline_fv(dat$Y, dat$X, dat$Z, K = K, df = 6L),
+  `FR ST` = function(dat)
+    fit_het_reg_l1(dat$Y, dat$X, dat$Z, K = K, lambda_r = 0.5),
+  `KernelPilot` = function(dat)
+    fit_kernel_pilot(dat$Y, dat$X, dat$Z, K = K, h = 0.25, lambda_r = 1e-3),
+  `RollWin` = function(dat)
+    fit_rolling_window(dat$Y, dat$X, dat$Z, K = K,
+                       w = max(3L, round(m / 8)), side = "centered"),
+  # New baselines (src/PAGFL.Rmd, src/HMMReg.Rmd)
+  `PAGFL` = function(dat)
+    fit_pagfl(dat$Y, dat$X, dat$Z, K = K),
+  `HMM-Reg` = function(dat)
+    fit_hmm_reg(dat$Y, dat$X, dat$Z, K = K, df = 6L, n_start = 3L)
+)
+```
+
+## Output adapter
+
+With group switching, a unit's coefficient path changes group over time, so
+each method is scored on its **time-varying** assignment when it has one:
+
+- `subject_group_t` is set to the method's `group_matrix` (n x m), which
+  `measure_ari_t()` then compares against the true effective partition at
+  every t.
+- For AFEM, `beta_hat_arr[i, t, ] = Gamma[group_matrix[i, t], t, ]`.
+  Baselines keep their own `beta_hat_arr`; when a method only returns
+  `Gamma`, it is broadcast by `subject_group` as in the July21 grid.
+
+```{r runner-adapter}
+scen_adapt_fit <- function(fit, dat, method) {
+  n <- dim(dat$X)[1L]; m <- dim(dat$X)[2L]
+  if (!is.null(fit$Gamma) && length(dim(fit$Gamma)) == 3L) {
+    fit$gamma_hat_arr <- fit$Gamma
+    fit$gamma_hat     <- .collapse_traj(fit$Gamma)
+  }
+  gm <- fit$group_matrix
+  if (!is.null(gm) && is.matrix(gm) && all(dim(gm) == c(n, m)))
+    fit$subject_group_t <- gm
+  needs_bha <- method == "AFEM" || is.null(fit$beta_hat_arr)
+  if (needs_bha && !is.null(fit$Gamma) && length(dim(fit$Gamma)) == 3L) {
+    G  <- fit$Gamma; K_ <- dim(G)[1L]; p <- dim(G)[3L]
+    sg <- as.integer(fit$subject_group)
+    bha <- array(NA_real_, c(n, m, p))
+    for (i in seq_len(n)) for (tt in seq_len(m)) {
+      g <- if (!is.null(fit$subject_group_t)) fit$subject_group_t[i, tt] else NA
+      if (is.na(g) && length(sg) >= i) g <- sg[i]
+      if (!is.na(g) && g >= 1L && g <= K_) bha[i, tt, ] <- G[g, tt, ]
+    }
+    fit$beta_hat_arr <- bha
+  }
+  fit
+}
+
+# K_hat(t) from the fitted trajectories: union-find over pairs whose gap is
+# below `thr` (identical to measure_K_gamma_fixed() in the July21 grid).
+scen_K_hat <- function(fit, dat, thr = 0.2) {
+  K_true <- .effective_K_trajectory(dat)
+  gha <- fit$gamma_hat_arr; gh <- fit$gamma_hat
+  use_full <- !is.null(gha) && length(dim(gha)) == 3L
+  M_ <- length(K_true)
+  if ((use_full && anyNA(gha)) || (!use_full && (is.null(gh) || anyNA(gh))))
+    return(list(K_hat_vec = rep(NA_integer_, M_), K_true = K_true))
+  K_ <- if (use_full) dim(gha)[1L] else nrow(gh)
+  pairs <- combn(K_, 2, simplify = FALSE)
+  K_hat_vec <- vapply(seq_len(M_), function(tt) {
+    parent <- seq_len(K_)
+    find_root <- function(x) { while (parent[x] != x) x <- parent[x]; x }
+    for (pr in pairs) {
+      d <- if (use_full) sqrt(sum((gha[pr[1], tt, ] - gha[pr[2], tt, ])^2))
+           else abs(gh[pr[1], tt] - gh[pr[2], tt])
+      if (is.finite(d) && d < thr) {
+        ra <- find_root(pr[1]); rb <- find_root(pr[2])
+        if (ra != rb) parent[rb] <- ra
+      }
+    }
+    length(unique(vapply(seq_len(K_), find_root, integer(1))))
+  }, integer(1))
+  list(K_hat_vec = K_hat_vec, K_true = K_true)
+}
+```
+
+## Running one scenario
+
+`run_scenario()` loops over exchange rates and replications, fits every
+method, and returns one row per (exchange, replication, method). Results are
+cached in `cache_file`; delete the file (or set `rerun = TRUE`) to refit.
+
+```{r runner-run}
+run_scenario <- function(traj_type, K, exchange_vals, n = 100L, m = 30L,
+                         p = 3L, r = 0L, sigma = 1, reps = 2L,
+                         change_time = NULL, methods = NULL,
+                         miss_mech = "none", miss_prop = 0,
+                         K_thr = 0.2, base_seed = 2026L,
+                         cache_file = NULL, rerun = FALSE, verbose = TRUE) {
+  # A cached run is reused; methods missing from it are fitted on the same
+  # simulated data sets (same seeds) and appended.
+  old <- NULL
+  if (!is.null(cache_file) && file.exists(cache_file) && !rerun) {
+    old <- readRDS(cache_file)
+    want <- if (is.null(methods)) names(scenario_fitters(K, m)) else methods
+    if (all(want %in% old$results$method)) return(old)
+    methods <- setdiff(want, old$results$method)
+  }
+  # evaluation.Rmd reads N, K, M as globals
+  assign("N", n, envir = globalenv()); assign("K", K, envir = globalenv())
+  assign("M", m, envir = globalenv())
+  fitters <- scenario_fitters(K, m)
+  if (!is.null(methods)) fitters <- fitters[methods]
+  rows <- list(); fits_keep <- list()
+  for (ex in exchange_vals) for (rep in seq_len(reps)) {
+    seed <- base_seed + 1000L * rep + round(1000 * ex)
+    dat <- simulate_data(n = n, m = m, K = K, p = p, r = r, sigma = sigma,
+                         traj_type = traj_type, seed = seed,
+                         class_change = ex > 0, change_prob = ex,
+                         change_time = change_time, group_seed = seed + 1L)
+    if (miss_mech != "none" && miss_prop > 0)
+      dat <- inject_missing(dat, miss_mech = miss_mech, miss_prop = miss_prop,
+                            seed = seed + 2L)
+    switched <- mean(apply(dat$true_groups, 1L, function(g) any(g != g[1L])))
+    for (meth in names(fitters)) {
+      t0  <- proc.time()[["elapsed"]]
+      fit <- tryCatch(fitters[[meth]](dat), error = function(e) e)
+      cpu <- proc.time()[["elapsed"]] - t0
+      row <- data.frame(traj_type = traj_type, K = K, n = n, m = m,
+                        exchange = ex, rep = rep, method = meth,
+                        switched_share = switched,
+                        beta_RMSE = NA_real_, gamma_RMSE = NA_real_,
+                        ARI_t = NA_real_, K_acc = NA_real_, K_MAE = NA_real_,
+                        cpu = cpu, status = "ok", stringsAsFactors = FALSE)
+      if (inherits(fit, "error")) {
+        row$status <- paste("fit failed:", conditionMessage(fit))
+      } else {
+        fit <- scen_adapt_fit(fit, dat, meth)
+        ga  <- tryCatch(measure_gamma_RMSE(fit, dat, return_perm = TRUE),
+                        error = function(e) list(rmse = NA_real_))
+        kh  <- tryCatch(scen_K_hat(fit, dat, K_thr), error = function(e) NULL)
+        kc  <- if (is.null(kh)) list(pct_correct = NA, MAE = NA) else
+               measure_K_correct(kh$K_hat_vec, dat)
+        row$beta_RMSE  <- tryCatch(measure_beta_RMSE(fit, dat), error = function(e) NA_real_)
+        row$gamma_RMSE <- ga$rmse
+        row$ARI_t      <- tryCatch(measure_ari_t(fit, dat), error = function(e) NA_real_)
+        row$K_acc      <- kc$pct_correct
+        row$K_MAE      <- kc$MAE
+        if (meth == "AFEM" && rep == 1L)
+          fits_keep[[as.character(ex)]] <- list(Gamma = fit$Gamma, G = dat$G,
+                                                perm = ga$perm,
+                                                t_seq = dat$t_seq,
+                                                K_hat = if (!is.null(kh)) kh$K_hat_vec,
+                                                K_true = if (!is.null(kh)) kh$K_true)
+      }
+      if (verbose)
+        message(sprintf("[%s] ex=%.2f rep=%d %-12s beta_RMSE=%.3f ARI=%.3f (%.1fs)",
+                        traj_type, ex, rep, meth, row$beta_RMSE, row$ARI_t, cpu))
+      rows[[length(rows) + 1L]] <- row
+    }
+  }
+  new_res <- do.call(rbind, rows)
+  if (!is.null(old)) {
+    new_res   <- rbind(old$results, new_res)
+    fits_keep <- if (length(fits_keep)) fits_keep else old$afem_fits
+  }
+  out <- list(results = new_res, afem_fits = fits_keep,
+              settings = list(traj_type = traj_type, K = K, n = n, m = m, p = p,
+                              r = r, sigma = sigma, reps = reps,
+                              exchange_vals = exchange_vals,
+                              miss_mech = miss_mech, miss_prop = miss_prop))
+  if (!is.null(cache_file)) {
+    dir.create(dirname(cache_file), showWarnings = FALSE, recursive = TRUE)
+    saveRDS(out, cache_file)
+  }
+  out
+}
+```
+
+## Tables and figures
+
+```{r runner-report}
+METRIC_LABELS <- c(beta_RMSE = "beta RMSE (lower is better)",
+                   gamma_RMSE = "gamma RMSE (lower is better)",
+                   ARI_t = "ARI(t) (higher is better)",
+                   K_acc = "share of t with correct K(t) (higher is better)")
+
+plot_truth <- function(traj_type, K, m = 200L) {
+  t_seq <- seq(0, 1, length.out = m)
+  G <- TRAJ_FNS[[traj_type]](t_seq)
+  df <- data.frame(t = rep(t_seq, each = K), value = as.vector(G),
+                   group = factor(rep(seq_len(K), times = m)))
+  ggplot(df, aes(t, value, colour = group)) + geom_line(linewidth = 1) +
+    labs(x = "t", y = expression(gamma[k](t)), colour = "group",
+         title = "True group trajectories (first covariate)") +
+    theme_bw(base_size = 10)
+}
+
+summary_table <- function(res, metric) {
+  d <- res$results[res$results$status == "ok", ]
+  agg <- aggregate(d[[metric]], list(method = d$method, exchange = d$exchange),
+                   function(x) mean(x, na.rm = TRUE))
+  wide <- reshape(agg, idvar = "method", timevar = "exchange", direction = "wide")
+  names(wide) <- sub("^x\\.", "exchange = ", names(wide))
+  wide <- wide[order(wide[[2]], decreasing = metric %in% c("ARI_t", "K_acc")), ]
+  rownames(wide) <- NULL
+  wide
+}
+
+plot_metric <- function(res, metric) {
+  d <- res$results[res$results$status == "ok", ]
+  agg <- aggregate(d[[metric]], list(method = d$method, exchange = d$exchange),
+                   function(x) mean(x, na.rm = TRUE))
+  agg$afem <- agg$method == "AFEM"
+  ggplot(agg, aes(exchange, x, group = method, colour = method)) +
+    geom_line(aes(linewidth = afem)) + geom_point(size = 1.5) +
+    scale_linewidth_manual(values = c(`FALSE` = 0.5, `TRUE` = 1.4), guide = "none") +
+    labs(x = "exchange rate (per-period switching probability)",
+         y = METRIC_LABELS[[metric]], colour = NULL) +
+    theme_bw(base_size = 10) + theme(legend.position = "right")
+}
+
+plot_afem_fits <- function(res) {
+  fl <- res$afem_fits
+  if (!length(fl)) return(NULL)
+  df <- do.call(rbind, lapply(names(fl), function(ex) {
+    f <- fl[[ex]]; K_ <- dim(f$G)[1]; m_ <- length(f$t_seq)
+    rbind(
+      data.frame(exchange = paste("exchange =", ex), t = rep(f$t_seq, each = K_),
+                 value = as.vector(f$G[, , 1]), group = factor(rep(seq_len(K_), m_)),
+                 type = "truth"),
+      if (!is.null(f$Gamma))
+        data.frame(exchange = paste("exchange =", ex),
+                   t = rep(f$t_seq, each = dim(f$Gamma)[1]),
+                   value = as.vector(f$Gamma[, , 1]),
+                   group = factor({ lab <- seq_len(dim(f$Gamma)[1])
+                                    if (length(f$perm) == length(lab)) lab <- f$perm
+                                    rep(lab, m_) }), type = "AFEM")
+    )
+  }))
+  ggplot(df, aes(t, value, colour = group, linetype = type)) + geom_line() +
+    facet_wrap(~ exchange) +
+    scale_linetype_manual(values = c(truth = "solid", AFEM = "dashed")) +
+    labs(x = "t", y = "first coefficient", colour = "group", linetype = NULL,
+         title = "AFEM fitted trajectories vs truth (replication 1)",
+         subtitle = "Fitted labels matched to true labels by the gamma-RMSE permutation") +
+    theme_bw(base_size = 9)
+}
+```

@@ -1,0 +1,370 @@
+---
+title: "02 Describe the CRSP panel"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  wide_rds: "data/crsp_wide.rds"
+---
+
+Panel description: firm coverage, entry/exit histogram, missingness heatmap
+and summary table. Source: `NIPS2026/Empirical/empirical_summary/summarize_crsp.R`
+(verbatim apart from `DATA_PATH`, now the `wide_rds` parameter).
+
+## summarize_crsp.R
+
+```{r}
+# Purpose : Summary statistics + missing-pattern visualizations for the CRSP
+#           panel stored as a LIST of two arrays:
+#             data$Y : matrix [N, T]      -- response (return)
+#             data$X : array  [N, T, P]   -- covariates
+#           Missingness in Y is encoded as NA.
+#
+# Outputs : Three PNG figures + one CSV table in OUT_DIR.
+#   (1) crsp_missing_heatmap.png   -- firm x time observed/missing
+#   (2) crsp_entry_exit_hist.png   -- entry & exit timing histograms
+#   (3) crsp_firm_coverage.png     -- per-firm observation count distribution
+#   (4) crsp_summary_table.csv     -- panel-level descriptives
+#
+# Usage   : Rscript summarize_crsp.R
+# ----------------------------------------------------------------------------
+# Pitfalls guarded against:
+#   * dim(data$Y) and dim(data$X)[1:2] checked for consistency.
+#   * is.finite() used (covers NA / NaN / +/-Inf).
+#   * Heatmap rendered from observed cells only (sparse) -- avoids creating a
+#     full N x T data.frame for ggplot when N=23805, T=707 (~16.8M cells).
+# ============================================================================
+```
+
+## 0. Setup
+
+```{r}
+# ---- 0. Setup --------------------------------------------------------------
+SCRIPT_DIR <- tryCatch(
+  dirname(normalizePath(sys.frame(1)$ofile)),
+  error = function(e) getwd()
+)
+
+
+DATA_PATH <- params$wide_rds
+OUT_DIR <- file.path(SCRIPT_DIR, "output", "crsp_summary")
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+})
+
+theme_nips <- function(base_size = 11) {
+  theme_bw(base_size = base_size) +
+    theme(
+      panel.grid.minor   = element_blank(),
+      panel.grid.major   = element_line(linewidth = 0.25, colour = "grey85"),
+      strip.background   = element_rect(fill = "grey95", colour = NA),
+      plot.title         = element_text(face = "bold", size = base_size + 1),
+      plot.subtitle      = element_text(colour = "grey30", size = base_size - 1),
+      legend.position    = "bottom"
+    )
+}
+PNG_DPI <- 300
+```
+
+## 1. Load list(data$Y, data$X)
+
+```{r}
+# ---- 1. Load list(data$Y, data$X) -----------------------------------------
+message("Loading CRSP from: ", DATA_PATH)
+stopifnot(file.exists(DATA_PATH))
+
+data <- readRDS(DATA_PATH)
+stopifnot(is.list(data), all(c("Y", "X") %in% names(data)))
+
+R <- data$Y                                # returns matrix [N, T]
+Xarr <- data$X                             # covariates  [N, T, P]
+
+stopifnot(is.matrix(R) || (is.array(R) && length(dim(R)) == 2L))
+stopifnot(is.array(Xarr), length(dim(Xarr)) == 3L)
+
+N   <- dim(R)[1]
+T_n <- dim(R)[2]
+P   <- dim(Xarr)[3]
+
+# Consistency check between Y and X
+if (!identical(dim(R), dim(Xarr)[1:2])) {
+  stop(sprintf("Dimension mismatch: dim(Y) = %s vs dim(X)[1:2] = %s",
+               paste(dim(R), collapse = " x "),
+               paste(dim(Xarr)[1:2], collapse = " x ")))
+}
+
+message(sprintf("Loaded: N = %s firms, T = %s times, P = %d covariates",
+                format(N, big.mark = ","), format(T_n, big.mark = ","), P))
+
+# Resolve names along firm/time axes if present
+firm_names <- if (!is.null(rownames(R))) rownames(R) else as.character(seq_len(N))
+time_names <- if (!is.null(colnames(R))) colnames(R) else as.character(seq_len(T_n))
+```
+
+## 2. Build observation mask
+
+```{r}
+# ---- 2. Build observation mask --------------------------------------------
+# Observed iff RET is finite. Use storage.mode shortcut: an integer mask
+# uses 4 bytes/cell (~67MB at 23805x707) -- acceptable.
+M <- is.finite(R)                  # logical N x T
+storage.mode(M) <- "integer"
+
+n_obs_per_firm <- rowSums(M)
+n_obs_per_time <- colSums(M)
+
+# Free the original return matrix if huge -- we only need M, n_obs_*, and
+# a finite-ret vector for moments.
+ret_finite <- R[is.finite(R)]
+rm(R); invisible(gc(verbose = FALSE))
+```
+
+## 3. Per-firm entry / exit / coverage
+
+```{r}
+# ---- 3. Per-firm entry / exit / coverage ----------------------------------
+has_obs <- n_obs_per_firm > 0L
+if (any(!has_obs)) {
+  message(sprintf("Note: %d firms have zero observed cells; excluded from entry/exit.",
+                  sum(!has_obs)))
+}
+
+entry_t <- rep(NA_integer_, N)
+exit_t  <- rep(NA_integer_, N)
+if (any(has_obs)) {
+  M_obs <- M[has_obs, , drop = FALSE]
+  entry_t[has_obs] <- max.col(M_obs, ties.method = "first")
+  exit_t[has_obs]  <- T_n + 1L - max.col(M_obs[, T_n:1, drop = FALSE],
+                                         ties.method = "first")
+  rm(M_obs)
+}
+
+span_t       <- exit_t - entry_t + 1L
+internal_gap <- span_t - n_obs_per_firm
+coverage     <- n_obs_per_firm / T_n
+
+firm_stats <- data.table(
+  firm_idx     = seq_len(N),
+  firm_id      = firm_names,
+  n_obs        = n_obs_per_firm,
+  entry_t      = entry_t,
+  exit_t       = exit_t,
+  span_t       = span_t,
+  internal_gap = internal_gap,
+  coverage     = coverage
+)
+```
+
+## 4. Resolve a date axis from time_names
+
+```{r}
+# ---- 4. Resolve a date axis from time_names -------------------------------
+parse_time_axis <- function(x) {
+  d <- suppressWarnings(as.Date(x, format = "%Y%m%d"))
+  if (mean(is.na(d)) < 0.5) return(d)
+  d <- suppressWarnings(as.Date(paste0(x, "-01")))
+  if (mean(is.na(d)) < 0.5) return(d)
+  d <- suppressWarnings(as.Date(x))
+  if (mean(is.na(d)) < 0.5) return(d)
+  return(NULL)
+}
+time_dates <- parse_time_axis(time_names)
+have_dates <- !is.null(time_dates) && all(!is.na(time_dates))
+```
+
+## 5. Summary table
+
+```{r}
+# ---- 5. Summary table -----------------------------------------------------
+tot_cells      <- as.numeric(N) * as.numeric(T_n)
+observed_cells <- sum(M)
+missing_pct    <- 100 * (1 - observed_cells / tot_cells)
+
+date_range <- if (have_dates) {
+  c(as.character(min(time_dates)), as.character(max(time_dates)))
+} else {
+  c(time_names[1], time_names[T_n])
+}
+
+summary_tab <- data.table(
+  statistic = c(
+    "Number of firms (N)",
+    "Number of time points (T)",
+    "Number of covariates (P)",
+    "Total panel cells (N x T)",
+    "Observed cells",
+    "Missing cells (%)",
+    "Mean firm tenure (obs)",
+    "Median firm tenure (obs)",
+    "Min firm tenure (obs)",
+    "Max firm tenure (obs)",
+    "Mean within-tenure gaps",
+    "Mean return",
+    "SD of return",
+    "Time index start",
+    "Time index end"
+  ),
+  value = c(
+    formatC(N,   big.mark = ","),
+    formatC(T_n, big.mark = ","),
+    formatC(P,   big.mark = ","),
+    formatC(tot_cells, big.mark = ",", format = "d"),
+    formatC(observed_cells, big.mark = ","),
+    sprintf("%.2f", missing_pct),
+    sprintf("%.1f", mean(firm_stats$n_obs)),
+    sprintf("%.1f", median(firm_stats$n_obs)),
+    formatC(min(firm_stats$n_obs), big.mark = ","),
+    formatC(max(firm_stats$n_obs), big.mark = ","),
+    sprintf("%.2f", mean(firm_stats$internal_gap, na.rm = TRUE)),
+    sprintf("%.4f", mean(ret_finite)),
+    sprintf("%.4f", sd(ret_finite)),
+    date_range[1],
+    date_range[2]
+  )
+)
+
+fwrite(summary_tab, file.path(OUT_DIR, "crsp_summary_table.csv"))
+message("Wrote: ", file.path(OUT_DIR, "crsp_summary_table.csv"))
+```
+
+## 6. Figure 1: Missing-pattern heatmap
+
+```{r}
+# ---- 6. Figure 1: Missing-pattern heatmap ---------------------------------
+firm_order <- firm_stats[order(entry_t, exit_t, na.last = TRUE), firm_idx]
+
+# Subsample firms uniformly along entry order (essential for N=23805).
+HEATMAP_MAX_FIRMS <- 23805
+if (N > HEATMAP_MAX_FIRMS) {
+  keep_pos   <- round(seq(1, N, length.out = HEATMAP_MAX_FIRMS))
+  firms_keep <- firm_order[keep_pos]
+  heat_subtitle <- sprintf("Subsampled to %d of %s firms (uniform along entry order)",
+                           HEATMAP_MAX_FIRMS, format(N, big.mark = ","))
+} else {
+  firms_keep <- firm_order
+  heat_subtitle <- sprintf("All %s firms shown", format(N, big.mark = ","))
+}
+
+# Sparse plotting: only observed cells, 1 row per cell. Far smaller than NxT.
+M_sub  <- M[firms_keep, , drop = FALSE]
+obs_pos <- which(M_sub == 1L, arr.ind = TRUE)
+heat_dt <- data.table(firm_idx = obs_pos[, 1], t_idx = obs_pos[, 2])
+rm(M_sub, obs_pos); invisible(gc(verbose = FALSE))
+
+time_breaks_idx <- round(seq(1, T_n, length.out = 8))
+time_breaks_lab <- if (have_dates) {
+  format(time_dates[time_breaks_idx], "%Y")
+} else {
+  time_names[time_breaks_idx]
+}
+
+p_heat <- ggplot(heat_dt, aes(x = t_idx, y = firm_idx)) +
+  geom_raster(fill = "#1f3b70") +
+  scale_x_continuous(breaks = time_breaks_idx, labels = time_breaks_lab,
+                     expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(
+    title    = "CRSP panel: observed (firm x time) cells",
+    subtitle = heat_subtitle,
+    x = if (have_dates) "Year" else "Time index",
+    y = "Firm (sorted by entry then exit)"
+  ) +
+  theme_nips() +
+  theme(panel.grid = element_blank())
+
+ggsave(file.path(OUT_DIR, "crsp_missing_heatmap.png"),
+       p_heat, width = 7.0, height = 4.5, units = "in", dpi = PNG_DPI)
+message("Wrote: crsp_missing_heatmap.png")
+```
+
+## 7. Figure 2: Entry/exit histogram
+
+```{r}
+# ---- 7. Figure 2: Entry/exit histogram ------------------------------------
+if (have_dates) {
+  ee_long <- rbind(
+    data.table(date = time_dates[firm_stats$entry_t], kind = "Entry"),
+    data.table(date = time_dates[firm_stats$exit_t],  kind = "Exit")
+  )[!is.na(date)]
+  ee_long[, bin := as.integer(format(date, "%Y"))]
+  x_lab <- "Year"
+} else {
+  n_bins_ee <- min(40L, T_n)
+  brks <- round(seq(1, T_n + 1L, length.out = n_bins_ee + 1L))
+  cut_idx <- function(t) cut(t, breaks = brks, include.lowest = TRUE,
+                             right = FALSE, labels = FALSE)
+  ee_long <- rbind(
+    data.table(bin = cut_idx(firm_stats$entry_t), kind = "Entry"),
+    data.table(bin = cut_idx(firm_stats$exit_t),  kind = "Exit")
+  )[!is.na(bin)]
+  x_lab <- "Time-index bin"
+}
+ee_counts <- ee_long[, .(n_firms = .N), by = .(kind, bin)]
+
+p_ee <- ggplot(ee_counts, aes(x = bin, y = n_firms, fill = kind)) +
+  geom_col(width = 0.85) +
+  facet_wrap(~ kind, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = c(Entry = "#2c7a4f", Exit = "#a8324a"),
+                    guide = "none") +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "Entry and exit timing of firms",
+    subtitle = "Counts of firms whose first / last observed cell falls in each bin",
+    x = x_lab, y = "Number of firms"
+  ) +
+  theme_nips()
+
+ggsave(file.path(OUT_DIR, "crsp_entry_exit_hist.png"),
+       p_ee, width = 7.0, height = 5.0, units = "in", dpi = PNG_DPI)
+message("Wrote: crsp_entry_exit_hist.png")
+```
+
+## 8. Figure 3: Per-firm coverage bar chart
+
+```{r}
+# ---- 8. Figure 3: Per-firm coverage bar chart -----------------------------
+n_bins  <- 40L
+brks    <- seq(0, T_n, length.out = n_bins + 1L)
+firm_stats[, cov_bin := cut(n_obs, breaks = brks,
+                            include.lowest = TRUE, right = TRUE)]
+cov_counts <- firm_stats[, .(n_firms = .N), by = cov_bin]
+cov_counts[, mid := (head(brks, -1) + tail(brks, -1))[as.integer(cov_bin)] / 2]
+cov_counts <- cov_counts[order(mid)]
+
+p_cov <- ggplot(cov_counts, aes(x = mid, y = n_firms)) +
+  geom_col(width = T_n / n_bins * 0.95, fill = "#1f3b70") +
+  scale_x_continuous(
+    name = "Time points observed per firm",
+    breaks = pretty(c(0, T_n), n = 6),
+    sec.axis = sec_axis(~ . / T_n,
+                        name = "Coverage (fraction of T)",
+                        labels = percent_format(accuracy = 1))
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "Per-firm coverage",
+    subtitle = sprintf("T = %d total; median coverage = %.1f%% (%d obs)",
+                       T_n,
+                       100 * median(firm_stats$coverage),
+                       as.integer(median(firm_stats$n_obs))),
+    y = "Number of firms"
+  ) +
+  theme_nips()
+
+ggsave(file.path(OUT_DIR, "crsp_firm_coverage.png"),
+       p_cov, width = 7.0, height = 4.0, units = "in", dpi = PNG_DPI)
+message("Wrote: crsp_firm_coverage.png")
+```
+
+## 9. Done
+
+```{r}
+# ---- 9. Done --------------------------------------------------------------
+message("\nAll outputs written to: ", OUT_DIR)
+print(summary_tab)
+```

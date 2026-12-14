@@ -1,0 +1,99 @@
+---
+title: "Scenario 04: four trajectories merging in sequence (K = 4 to 1)"
+output:
+  pdf_document:
+    toc: true
+params:
+  exchange_vals: !r c(0, 0.02, 0.05, 0.10, 0.20)
+  n: 100
+  m: 40
+  p: 3
+  reps: 5
+  methods: !r NULL
+  rerun: false
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 3.6)
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+source_rmd("scenario_runner.Rmd")
+TRAJ <- "sequential_merging4"; K_TRUE <- 4L
+```
+
+## Setting
+
+Four trajectories that merge one after another.
+
+- `traj_type = "sequential_merging4"`, K = 4, n = `r params$n`, m = `r params$m`,
+  p = `r params$p`, no Z covariates, sigma = 1, no missing data.
+- Group switching (exchange): from period m/2 onward each unit moves to
+  another group with probability `exchange` per period. Exchange rates:
+  `r paste(params$exchange_vals, collapse = ", ")`.
+- `r params$reps` replications per exchange rate. The 10 original methods use the
+  July21 grid tuning; PAGFL and HMM-Reg (depmixS4) are added as new
+  baselines (see `scenario_runner.Rmd`).
+
+```{r truth, fig.height = 3}
+plot_truth(TRAJ, K_TRUE)
+```
+
+```{r run, include = FALSE}
+res <- run_scenario(TRAJ, K_TRUE, params$exchange_vals,
+                    n = params$n, m = params$m, p = params$p,
+                    reps = params$reps, methods = params$methods,
+                    cache_file = file.path("results", paste0("04_", TRAJ, ".rds")),
+                    rerun = isTRUE(params$rerun))
+```
+
+Share of units that switch group at least once:
+
+```{r switched}
+sw <- aggregate(switched_share ~ exchange,
+                unique(res$results[, c("exchange", "rep", "switched_share")]), mean)
+knitr::kable(t(setNames(round(sw$switched_share, 2), sw$exchange)),
+             caption = "Mean share of units that ever switch, by exchange rate")
+```
+
+Failed fits: `r sum(res$results$status != "ok")` of `r nrow(res$results)`.
+
+## Coefficient accuracy
+
+```{r beta}
+knitr::kable(summary_table(res, "beta_RMSE"), digits = 3,
+             caption = "Mean beta RMSE (unit-level coefficient paths)")
+plot_metric(res, "beta_RMSE")
+```
+
+```{r gamma}
+knitr::kable(summary_table(res, "gamma_RMSE"), digits = 3,
+             caption = "Mean gamma RMSE (group trajectories, best label permutation)")
+plot_metric(res, "gamma_RMSE")
+```
+
+## Group recovery
+
+```{r ari}
+knitr::kable(summary_table(res, "ARI_t"), digits = 3,
+             caption = "Mean ARI(t), averaged over periods")
+plot_metric(res, "ARI_t")
+```
+
+```{r kacc}
+knitr::kable(summary_table(res, "K_acc"), digits = 3,
+             caption = "Share of periods where the number of distinct trajectories K(t) is correct")
+plot_metric(res, "K_acc")
+```
+
+## AFEM fits
+
+```{r afemfit, fig.height = 5.5}
+plot_afem_fits(res)
+```
+
+## Run time
+
+```{r cpu}
+knitr::kable(summary_table(res, "cpu"), digits = 2,
+             caption = "Mean seconds per fit")
+```

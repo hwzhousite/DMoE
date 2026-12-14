@@ -1,0 +1,752 @@
+---
+title: "04 Run the strategies"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  wide_rds: "data/crsp_wide.rds"
+  run_homogeneous: TRUE
+  run_seg_spline: TRUE
+  run_seg_spline_merge: TRUE
+  run_flex_timewise: TRUE
+  run_indiv_spline: FALSE
+  run_indiv_spline_fv: FALSE
+  run_afem: FALSE
+  run_afem2: FALSE
+  run_afem2_full: FALSE
+  run_afem2_full_w120: FALSE
+  mv_rds: ""
+---
+
+Runs each strategy through `backtest()` on the wide CRSP panel and saves one
+RDS per strategy under `results/strategies/`. Sources:
+`NIPS2026/Empirical/factor15_script/config.R` and `run_*.R`. Hard-coded
+`readRDS("/Users/...")` paths now read `params$wide_rds`. Each strategy chunk
+can be switched on or off with its `run_*` parameter.
+
+```{r}
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+source_rmd("03_backtest_framework.Rmd")
+```
+
+## Configuration (config.R)
+
+```{r}
+##############################################################################
+#  config.R — shared settings for all per-strategy backtest scripts.
+#
+#  Sourced by:
+#    run_homogeneous.R, run_seg_spline.R, run_seg_spline_merge.R,
+#    run_flex_timewise.R, combine_backtests.R
+##############################################################################
+
+# ── Wide-panel input ────────────────────────────────────────────────────────
+# Expected structure (matches backtest.R example):
+#   wide$Y      : n × T returns
+#   wide$X      : n × T × p characteristics (one slice is "MV")
+#   wide$chars  : length-p character vector of names
+#   wide$dates  : length-T date vector
+#   wide$exchcd : n × T exchange-code matrix (optional, NYSE break filter)
+WIDE_RDS <- params$wide_rds
+
+# ── Backtest knobs ──────────────────────────────────────────────────────────
+WIDTH     <- 120L      # rolling window (months) — matches paper example
+N_DECILES <- 10L
+ROLL_K    <- 12L
+
+# ── Output layout ───────────────────────────────────────────────────────────
+# Each strategy writes ONE RDS (the full backtest() return value).
+ROOT_OUT      <- "results/strategies"
+COMBINED_RDS  <- "results/backtest_all.rds"
+COMBINED_PLOT <- "results/cum_log_returns.png"
+SUMMARY_CSV   <- "results/summary_table.csv"
+SUMMARY_TEX   <- "results/summary_table.tex"
+
+# ── Strategy → display label registry ───────────────────────────────────────
+STRATEGY_LABELS <- c(
+  homogeneous      = "Homogeneous",
+  seg_spline       = "Seg-Spline",
+  seg_spline_merge = "Seg-Spline-Merge",
+  flex_timewise    = "FlexTimewise"
+)
+
+# ── Helpers ─────────────────────────────────────────────────────────────────
+.load_wide <- function(path = WIDE_RDS) {
+  if (!file.exists(path)) stop("WIDE_RDS not found: ", path)
+  wide <- readRDS(path)
+  for (nm in c("Y", "X", "dates"))
+    if (is.null(wide[[nm]])) stop("wide panel missing field: ", nm)
+
+  mv_idx <- if (!is.null(wide$chars)) which(wide$chars == "MV") else integer(0)
+  if (!length(mv_idx))
+    warning("MV not found in wide$chars — value-weighted PnL will be NA")
+  MV <- if (length(mv_idx)) wide$X[, , mv_idx[1L]] else NULL
+
+  list(Y = wide$Y, X = wide$X, MV = MV,
+       dates = wide$dates, chars = wide$chars, exchcd = wide$exchcd)
+}
+
+.ensure_dir <- function(path) {
+  if (!dir.exists(path))
+    dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  path
+}
+
+# Resolve the directory holding this file so we can source siblings robustly.
+.this_dir <- function() {
+  tryCatch({
+    f <- sys.frames()[[length(sys.frames())]]$filename
+    if (!is.null(f) && nzchar(f)) dirname(normalizePath(f)) else getwd()
+  }, error = function(e) getwd())
+}
+
+# Added: labels for the two individual-spline strategies (missing in config.R,
+# so run_indiv_spline*.R stopped at STRATEGY_LABELS[[STRATEGY]]).
+STRATEGY_LABELS <- c(STRATEGY_LABELS, indiv_spline = "Indiv-Spline",
+                     indiv_spline_fv = "Indiv-Spline-FV")
+# Added: AFEM strategy (new estimator src/realdata/AFEM.Rmd).
+STRATEGY_LABELS <- c(STRATEGY_LABELS, afem = "AFEM")
+
+# Added 2026-12-11: corrected AFEM wrapper est_afem2 (see DMOEtools R/realdata_AFEM.R).
+STRATEGY_LABELS <- c(STRATEGY_LABELS, afem2 = "AFEM (corrected)")
+STRATEGY_LABELS <- c(STRATEGY_LABELS, afem2_full = "AFEM (all firms)")
+STRATEGY_LABELS <- c(STRATEGY_LABELS, afem2_full_w120 = "AFEM (all firms, 120-month average)")
+
+# Added 2026-12-11: market value for value weights and size segments.
+# crsp_wide.rds (from 01) holds MV rank-standardised to (-0.5, 0.5), so exp(MV)
+# is not a market value and the VW portfolios are almost equal-weighted. If
+# params$mv_rds is set, MV is the raw log market value from that file
+# (e.g. crsp_origin.rds), matched by permno. Size segments are unchanged by
+# this (they use within-month quantiles, which the rank transform preserves).
+.mv_for <- function(wide) {
+  if (!nzchar(params$mv_rds)) return(wide$X[, , which(wide$chars == "MV")])
+  o <- readRDS(params$mv_rds)
+  i <- match(wide$permnos, o$permnos)
+  if (anyNA(i) || !identical(o$dates, wide$dates)) stop("mv_rds does not match wide_rds")
+  o$X[i, , which(o$chars == "MV")]
+}
+```
+
+## Strategy: homogeneous (run_homogeneous.R)
+
+```{r, eval=params$run_homogeneous}
+##############################################################################
+#  run_homogeneous.R — pooled OLS + causal rolling mean
+#
+#  Run:    Rscript run_homogeneous.R
+#  Writes: results/strategies/homogeneous.rds
+##############################################################################
+
+STRATEGY <- "homogeneous"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+## ── Run homogeneous baseline ───────────────────────────────────────────────
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV, WIDTH = 120L,
+  beta_estimator = est_homogeneous,
+  dates = dates
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: seg_spline (run_seg_spline.R)
+
+```{r, eval=params$run_seg_spline}
+##############################################################################
+#  run_seg_spline.R — segmented OLS (size deciles) + spline smoothing
+#
+#  Run:    Rscript run_seg_spline.R
+#  Writes: results/strategies/seg_spline.rds
+##############################################################################
+
+
+STRATEGY <- "seg_spline"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+SIZE_BREAKS    <- seq(0.10, 0.90, by = 0.10)   # NYSE deciles
+SPLINE_DF      <- NULL                          # NULL → GCV
+SPLINE_MIN_OBS <- 24L
+K_AVG          <- 12L
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, N_SEG=%d\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH,
+            length(SIZE_BREAKS) + 1L))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_seg_spline,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_seg_spline:
+  SIZE_BREAKS    = SIZE_BREAKS,
+  SPLINE_DF      = SPLINE_DF,
+  SPLINE_MIN_OBS = SPLINE_MIN_OBS,
+  K_AVG          = K_AVG
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(SIZE_BREAKS = SIZE_BREAKS, SPLINE_DF = SPLINE_DF,
+                     SPLINE_MIN_OBS = SPLINE_MIN_OBS, K_AVG = K_AVG)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: seg_spline_merge (run_seg_spline_merge.R)
+
+```{r, eval=params$run_seg_spline_merge}
+##############################################################################
+#  run_seg_spline_merge.R — segmented + spline + adaptive fusion
+#
+#  Run:    Rscript run_seg_spline_merge.R
+#  Writes: results/strategies/seg_spline_merge.rds
+##############################################################################
+
+
+STRATEGY <- "seg_spline_merge"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+SIZE_BREAKS    <- seq(0.10, 0.90, by = 0.10)
+SPLINE_DF      <- NULL
+SPLINE_MIN_OBS <- 24L
+K_AVG          <- 12L
+TAU_REL        <- 0.30
+MERGE_ITER     <- 3L
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, TAU_REL=%.2f\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH, TAU_REL))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_seg_spline_merge,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_seg_spline_merge:
+  SIZE_BREAKS    = SIZE_BREAKS,
+  SPLINE_DF      = SPLINE_DF,
+  SPLINE_MIN_OBS = SPLINE_MIN_OBS,
+  K_AVG          = K_AVG,
+  TAU_REL        = TAU_REL,
+  MERGE_ITER     = MERGE_ITER
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(SIZE_BREAKS = SIZE_BREAKS, SPLINE_DF = SPLINE_DF,
+                     SPLINE_MIN_OBS = SPLINE_MIN_OBS, K_AVG = K_AVG,
+                     TAU_REL = TAU_REL, MERGE_ITER = MERGE_ITER)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: flex_timewise (run_flex_timewise.R)
+
+```{r, eval=params$run_flex_timewise}
+##############################################################################
+#  run_flex_timewise.R — FlexMix mixture-of-regressions per window month
+#                        + Hungarian alignment + spline smoothing
+#
+#  Run:    Rscript run_flex_timewise.R
+#  Writes: results/strategies/flex_timewise.rds
+#
+#  Dependencies (install once):
+#    install.packages(c("flexmix", "clue"))
+##############################################################################
+
+STRATEGY <- "flex_timewise"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+K_FLEX         <- 2L
+SPLINE_DF      <- NULL
+SPLINE_MIN_OBS <- 24L
+K_AVG          <- 12L
+FLEX_MINPRIOR  <- 0.05
+FLEX_ITER_MAX  <- 200L
+FLEX_NREP      <- 1L
+ALIGN_REF      <- "previous"
+
+if (!requireNamespace("flexmix", quietly = TRUE))
+  stop("Install flexmix first: install.packages('flexmix')")
+if (!requireNamespace("clue", quietly = TRUE))
+  warning("clue not installed — Hungarian label alignment will be skipped")
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, K_FLEX=%d\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH, K_FLEX))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_flex_timewise,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_flex_timewise:
+  K_FLEX         = K_FLEX,
+  SPLINE_DF      = SPLINE_DF,
+  SPLINE_MIN_OBS = SPLINE_MIN_OBS,
+  K_AVG          = K_AVG,
+  FLEX_MINPRIOR  = FLEX_MINPRIOR,
+  FLEX_ITER_MAX  = FLEX_ITER_MAX,
+  FLEX_NREP      = FLEX_NREP,
+  ALIGN_REF      = ALIGN_REF
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K_FLEX = K_FLEX, SPLINE_DF = SPLINE_DF,
+                     SPLINE_MIN_OBS = SPLINE_MIN_OBS, K_AVG = K_AVG,
+                     FLEX_MINPRIOR = FLEX_MINPRIOR,
+                     FLEX_ITER_MAX = FLEX_ITER_MAX, FLEX_NREP = FLEX_NREP,
+                     ALIGN_REF = ALIGN_REF)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: indiv_spline (run_indiv_spline.R)
+
+```{r, eval=params$run_indiv_spline}
+##############################################################################
+#  run_indiv_spline.R — individualized B-spline + K-means on COEFFICIENTS
+#
+#  Run:    Rscript run_indiv_spline.R
+#  Writes: results/strategies/indiv_spline.rds
+##############################################################################
+
+
+STRATEGY <- "indiv_spline"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+K_CLUSTER      <- 2L      # number of K-means clusters
+DF_SPLINE      <- 6L      # B-spline degrees of freedom
+DEGREE         <- 3L      # cubic
+LAMBDA         <- 0.1     # ridge penalty
+K_AVG          <- 12L     # endpoint averaging window
+MIN_OBS_FIRM   <- NULL    # NULL → max(p1*DF + 1, 2*(p1 + DF))
+KM_NSTART      <- 20L
+KM_ITER        <- 100L
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, K=%d, df=%d\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH,
+            K_CLUSTER, DF_SPLINE))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_indiv_spline,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_indiv_spline:
+  K              = K_CLUSTER,
+  DF_SPLINE      = DF_SPLINE,
+  DEGREE         = DEGREE,
+  LAMBDA         = LAMBDA,
+  K_AVG          = K_AVG,
+  MIN_OBS_FIRM   = MIN_OBS_FIRM,
+  KM_NSTART      = KM_NSTART,
+  KM_ITER        = KM_ITER
+)
+
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_CLUSTER, DF_SPLINE = DF_SPLINE, DEGREE = DEGREE,
+                     LAMBDA = LAMBDA, K_AVG = K_AVG,
+                     MIN_OBS_FIRM = MIN_OBS_FIRM,
+                     KM_NSTART = KM_NSTART, KM_ITER = KM_ITER)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: indiv_spline_fv (run_indiv_spline_fv.R)
+
+```{r, eval=params$run_indiv_spline_fv}
+##############################################################################
+#  run_indiv_spline_fv.R — individualized B-spline + K-means on FITTED VALUES
+#
+#  Run:    Rscript run_indiv_spline_fv.R
+#  Writes: results/strategies/indiv_spline_fv.rds
+##############################################################################
+
+
+STRATEGY <- "indiv_spline_fv"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+K_CLUSTER      <- 2L              # number of K-means clusters
+DF_SPLINE      <- 6L              # B-spline degrees of freedom
+DEGREE         <- 3L              # cubic
+LAMBDA         <- 0.1             # ridge penalty
+K_AVG          <- 12L             # endpoint averaging window
+MIN_OBS_FIRM   <- NULL            # NULL → max(p1*DF + 1, 2*(p1 + DF))
+KM_NSTART      <- 20L
+KM_ITER        <- 100L
+FV_TYPE        <- "representative" # "representative" | "as_observed"
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, K=%d, df=%d, FV=%s\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH,
+            K_CLUSTER, DF_SPLINE, FV_TYPE))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_indiv_spline_fv,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_indiv_spline_fv:
+  K              = K_CLUSTER,
+  DF_SPLINE      = DF_SPLINE,
+  DEGREE         = DEGREE,
+  LAMBDA         = LAMBDA,
+  K_AVG          = K_AVG,
+  MIN_OBS_FIRM   = MIN_OBS_FIRM,
+  KM_NSTART      = KM_NSTART,
+  KM_ITER        = KM_ITER,
+  FV_TYPE        = FV_TYPE
+)
+
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_CLUSTER, DF_SPLINE = DF_SPLINE, DEGREE = DEGREE,
+                     LAMBDA = LAMBDA, K_AVG = K_AVG,
+                     MIN_OBS_FIRM = MIN_OBS_FIRM,
+                     KM_NSTART = KM_NSTART, KM_ITER = KM_ITER,
+                     FV_TYPE = FV_TYPE)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs → %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY,
+            proc.time()[["elapsed"]] - t0,
+            OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: afem (new)
+
+AFEM fitted on a sample of `N_FIT` firms per window, refitted every
+`REFIT_EVERY` months; every firm is assigned to the group with the smallest
+recent residuals. See `../src/realdata/AFEM.Rmd`. Off by default because it is
+the slowest strategy: with the defaults below expect a few minutes per refit,
+i.e. several hours for the full CRSP sample.
+
+```{r, eval=params$run_afem}
+STRATEGY <- "afem"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+# Strategy-specific knobs
+K_AFEM      <- 3L
+N_FIT       <- 300L
+MIN_OBS     <- 60L
+K_AVG       <- 12L
+ASSIGN_WIN  <- 12L
+REFIT_EVERY <- 12L
+
+cat(sprintf("[%s] loading wide panel...\n", STRATEGY))
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+cat(sprintf("[%s] backtest: n=%d, T=%d, p=%d, WIDTH=%d, K=%d\n",
+            STRATEGY, nrow(Y), ncol(Y), dim(X)[3], WIDTH, K_AFEM))
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_afem,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  # forwarded to est_afem:
+  K           = K_AFEM,
+  N_FIT       = N_FIT,
+  MIN_OBS     = MIN_OBS,
+  K_AVG       = K_AVG,
+  ASSIGN_WIN  = ASSIGN_WIN,
+  REFIT_EVERY = REFIT_EVERY
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_AFEM, N_FIT = N_FIT, MIN_OBS = MIN_OBS,
+                     K_AVG = K_AVG, ASSIGN_WIN = ASSIGN_WIN,
+                     REFIT_EVERY = REFIT_EVERY)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs -> %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY, proc.time()[["elapsed"]] - t0, OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: afem2 (corrected AFEM, 2026-12-11)
+
+`est_afem2()`: AFEM fitted on z-scored characteristics with the intercept as the
+homogeneous part (common to all firms), so groups differ only in their
+characteristic slopes; otherwise the same settings as `afem`.
+
+```{r, eval=params$run_afem2}
+STRATEGY <- "afem2"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+K_AFEM      <- 3L
+N_FIT       <- 300L
+MIN_OBS     <- 60L
+K_AVG       <- 12L
+ASSIGN_WIN  <- 12L
+REFIT_EVERY <- 12L
+
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_afem2,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  K           = K_AFEM,
+  N_FIT       = N_FIT,
+  MIN_OBS     = MIN_OBS,
+  K_AVG       = K_AVG,
+  ASSIGN_WIN  = ASSIGN_WIN,
+  REFIT_EVERY = REFIT_EVERY,
+  COMMON_INTERCEPT = TRUE,
+  STANDARDIZE = TRUE,
+  FIT_CACHE_DIR = "results/afem2_fits"   # refits can be precomputed in parallel by afem2_prefit.R
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_AFEM, N_FIT = N_FIT, MIN_OBS = MIN_OBS,
+                     K_AVG = K_AVG, ASSIGN_WIN = ASSIGN_WIN,
+                     REFIT_EVERY = REFIT_EVERY, COMMON_INTERCEPT = TRUE,
+                     STANDARDIZE = TRUE)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs -> %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY, proc.time()[["elapsed"]] - t0, OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: afem2_full (corrected AFEM on all firms, 2026-12-12)
+
+As `afem2`, but AFEM is fitted on every firm with at least `MIN_OBS` complete
+months in the window (`N_FIT = Inf`), using `adaptive_fusion_em_fast()` (the
+same algorithm with the per-unit loops vectorised; it reproduces
+`adaptive_fusion_em()` to about 1e-14).
+
+```{r, eval=params$run_afem2_full}
+STRATEGY <- "afem2_full"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+K_AFEM      <- 3L
+N_FIT       <- Inf
+MIN_OBS     <- 60L
+K_AVG       <- 12L
+ASSIGN_WIN  <- 12L
+REFIT_EVERY <- 12L
+
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_afem2,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  K           = K_AFEM,
+  N_FIT       = N_FIT,
+  MIN_OBS     = MIN_OBS,
+  K_AVG       = K_AVG,
+  ASSIGN_WIN  = ASSIGN_WIN,
+  REFIT_EVERY = REFIT_EVERY,
+  COMMON_INTERCEPT = TRUE,
+  STANDARDIZE = TRUE,
+  FAST        = TRUE,
+  save_tag    = "afem2_full",
+  FIT_CACHE_DIR = "results/afem2_full_fits"   # refits can be precomputed by afem2_prefit.R
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_AFEM, N_FIT = N_FIT, MIN_OBS = MIN_OBS,
+                     K_AVG = K_AVG, ASSIGN_WIN = ASSIGN_WIN,
+                     REFIT_EVERY = REFIT_EVERY, COMMON_INTERCEPT = TRUE,
+                     STANDARDIZE = TRUE, FAST = TRUE)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs -> %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY, proc.time()[["elapsed"]] - t0, OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```
+
+## Strategy: afem2_full_w120 (sensitivity, 2026-12-12)
+
+As `afem2_full` (same fits, read from the same cache), but each group's forecast
+coefficient is the average of its trajectory over the whole 120-month window
+(`K_AVG = 120`) instead of the last 12 months. This matches the horizon of the
+Homogeneous baseline (a Fama-MacBeth average over the window). Note: this
+variant was added after seeing the `afem2_full` result, so it is a sensitivity
+check, not an ex-ante choice.
+
+```{r, eval=params$run_afem2_full_w120}
+STRATEGY <- "afem2_full_w120"
+OUT_RDS  <- file.path(.ensure_dir(ROOT_OUT), paste0(STRATEGY, ".rds"))
+
+K_AFEM      <- 3L
+N_FIT       <- Inf
+MIN_OBS     <- 60L
+K_AVG       <- 120L
+ASSIGN_WIN  <- 12L
+REFIT_EVERY <- 12L
+
+wide <- readRDS(WIDE_RDS)
+Y      <- wide$Y
+X      <- wide$X
+MV     <- .mv_for(wide)
+dates  <- wide$dates
+
+t0 <- proc.time()[["elapsed"]]
+res <- backtest(
+  Y = Y, X = X, MV = MV,
+  WIDTH          = WIDTH,
+  beta_estimator = est_afem2,
+  N_DECILES      = N_DECILES,
+  ROLL_K         = ROLL_K,
+  dates          = dates,
+  verbose        = TRUE,
+  K           = K_AFEM,
+  N_FIT       = N_FIT,
+  MIN_OBS     = MIN_OBS,
+  K_AVG       = K_AVG,
+  ASSIGN_WIN  = ASSIGN_WIN,
+  REFIT_EVERY = REFIT_EVERY,
+  COMMON_INTERCEPT = TRUE,
+  STANDARDIZE = TRUE,
+  FAST        = TRUE,
+  save_tag    = "afem2_full",
+  FIT_CACHE_DIR = "results/afem2_full_fits"   # refits can be precomputed by afem2_prefit.R
+)
+res$strategy <- STRATEGY
+res$label    <- STRATEGY_LABELS[[STRATEGY]]
+res$WIDTH    <- WIDTH
+res$params   <- list(K = K_AFEM, N_FIT = N_FIT, MIN_OBS = MIN_OBS,
+                     K_AVG = K_AVG, ASSIGN_WIN = ASSIGN_WIN,
+                     REFIT_EVERY = REFIT_EVERY, COMMON_INTERCEPT = TRUE,
+                     STANDARDIZE = TRUE, FAST = TRUE)
+
+saveRDS(res, OUT_RDS)
+cat(sprintf("[%s] done in %.1fs -> %s\n  EW Sharpe = %.3f   VW Sharpe = %.3f\n",
+            STRATEGY, proc.time()[["elapsed"]] - t0, OUT_RDS,
+            res$sharpe_eq, res$sharpe_vw))
+```

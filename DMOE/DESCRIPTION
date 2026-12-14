@@ -1,0 +1,21 @@
+Package: DMOE
+Type: Package
+Title: Adaptive Fusion EM for Dynamic Mixtures of Experts
+Version: 0.1.0
+Authors@R: person("Haowen", "Zhou", role = c("aut", "cre"),
+                  email = "haowen@example.invalid")
+Description: Core algorithm of the DMOE project: the adaptive fusion EM
+    estimator for time-varying mixtures of regressions with merging and
+    splitting groups. Baselines, real-data estimators and helper functions
+    live in the companion package 'DMOEtools'.
+License: file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1)
+Imports:
+    splines,
+    stats
+Suggests:
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Roxygen: list(markdown = FALSE)
+RoxygenNote: 7.3.1

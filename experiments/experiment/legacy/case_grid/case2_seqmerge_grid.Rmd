@@ -1,0 +1,489 @@
+---
+title: "Case 2 grid: sequential merge (K = 4) over n, m, missing proportion"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  n_reps: ""
+  n_cores: ""
+---
+
+Grid sweep from `NIPS2026/Simulation2/run_case2.R`: m in (36, 60, 120), n in (50, 100, 200), missing
+proportion in (0.2, 0.3, 0.4), three missing mechanisms; AFEM + 8 baselines
+per replication. Changes: algorithm code loaded from `src/`, metrics from
+`metrics.Rmd`, `n_reps` / `n_cores` are parameters (empty `n_cores` = all
+cores but one), and the AFEM fit is wrapped in `afem_standardize_output()`.
+
+```{r}
+##############################################################################
+#  run_case2.R  --  Case2 (S2): Sequential merging (K=4) with oscillations
+#
+#  GRID SWEEP over:
+#    m         in {36, 60, 120}        (panel length)
+#    n         in {50, 100, 200}       (number of subjects)
+#    miss_prop in {0.20, 0.30, 0.40}   (severity)
+#    miss_mech in {random_entry, random_exit, random_drop}
+#
+#  Total conditions: 3 x 3 x 3 x 3 = 81
+#  For each condition: N_REPS Monte Carlo replications, fitting AFEM +
+#  8 baselines per replication.
+#
+#  USAGE
+#    Rscript run_case2.R [N_REPS] [N_CORES]
+#    Rscript run_case2.R 50 8
+#    source("run_case2.R")    # uses defaults below
+#
+#  OUTPUTS  (written to OUT_DIR = "results_case2")
+#    case2_raw.csv      : one row per (rep, condition, method); all metrics
+#    case2_summary.csv  : mean +/- sd per (condition, method) across reps
+#    case2_progress.log : per-condition timing log
+##############################################################################
+```
+
+## 0. Packages
+
+```{r}
+## ── 0. Packages ─────────────────────────────────────────────────────────────
+suppressPackageStartupMessages({
+  library(splines); library(flexmix); library(clue); library(mclust)
+  library(parallel)
+})
+```
+
+## 1. Source algorithm files
+
+```{r}
+## ── 1. Source algorithm files ───────────────────────────────────────────────
+library(DMOE); library(DMOEtools)   # DMOE = AFEM core; DMOEtools = baselines, real-data estimators, source_rmd()
+source_rmd("metrics.Rmd")      # experiment/case_grid/
+```
+
+## 2. CLI args / defaults
+
+```{r}
+## ── 2. CLI args / defaults ──────────────────────────────────────────────────
+args     <- c(params$n_reps, params$n_cores)   # was: commandArgs()
+`%||%`   <- function(a, b) if (is.null(a) || is.na(a) || a == "") b else a
+N_REPS   <- as.integer(args[1] %||% 50L)
+N_CORES  <- as.integer(args[2] %||% max(1L, parallel::detectCores() - 1L))
+
+OUT_DIR  <- "results_case2"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(OUT_DIR, "per_condition"),
+           showWarnings = FALSE, recursive = TRUE)
+LOG_FILE <- file.path(OUT_DIR, "case2_progress.log")
+```
+
+## 3. Fixed experiment constants
+
+```{r}
+## ── 3. Fixed experiment constants ───────────────────────────────────────────
+P     <- 3L
+Q     <- 2L
+K     <- 4L
+SIGMA <- 0.5
+```
+
+## 4. Grids
+
+```{r}
+## ── 4. Grids ────────────────────────────────────────────────────────────────
+M_GRID         <- c(36L, 60L, 120L)
+N_GRID         <- c(50L, 100L, 200L)
+MISS_PROP_GRID <- c(0.20, 0.30, 0.40)
+MECH_GRID      <- c("random_entry", "random_exit", "random_drop")
+```
+
+## 5. Trajectory function (Case2 / S2 — K=4 sequential merging)
+
+```{r}
+## ── 5. Trajectory function (Case2 / S2 — K=4 sequential merging) ────────────
+## Cosine taper: 1 at t_start, 0 at t_end, smooth transition in between.
+.ct <- function(t, t_start, t_end) {
+  u <- pmin(pmax((t - t_start) / (t_end - t_start), 0), 1)
+  0.5 * (1 + cos(pi * u))
+}
+
+gamma_seq_merge <- function(t) {
+  base <- 3.5 +
+    0.60 * sin(2 * pi * t + 0.4) +
+    0.30 * sin(6 * pi * t + 1.0) +
+    0.15 * sin(12 * pi * t)
+  dev1 <- +2.80 + 0.90 * sin(2 * pi * t)       + 0.45 * sin(5 * pi * t + 0.2) + 0.20 * sin(9  * pi * t + 1.1)
+  dev2 <- +0.90 + 0.70 * sin(2 * pi * t + 0.5) + 0.35 * sin(7 * pi * t + 0.8) + 0.18 * sin(11 * pi * t + 0.6)
+  dev3 <- -0.80 + 0.75 * sin(2 * pi * t + 1.0) + 0.40 * sin(5 * pi * t + 1.5) + 0.20 * sin(10 * pi * t + 0.9)
+  dev4 <- -2.60 + 0.85 * sin(2 * pi * t + 1.8) + 0.42 * sin(6 * pi * t + 0.3) + 0.22 * sin(8  * pi * t + 2.0)
+
+  tap12   <- .ct(t, 0.20, 0.42)
+  tap34   <- .ct(t, 0.42, 0.65)
+  tap_all <- .ct(t, 0.65, 0.85)
+
+  rbind(
+    k1 = base + dev1 * tap12 + dev2 * (1 - tap12) * tap_all,
+    k2 = base + dev2 * tap12 + dev2 * (1 - tap12) * tap_all,
+    k3 = base + dev3 * tap34 + dev3 * (1 - tap34) * tap_all,
+    k4 = base + dev4 * tap34 + dev3 * (1 - tap34) * tap_all
+  )
+}
+```
+
+## 6. Data generator
+
+```{r}
+## ── 6. Data generator ───────────────────────────────────────────────────────
+simulate_S2 <- function(n, m, p = P, q = Q, K = 4L, sigma = SIGMA, seed = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  t_seq <- seq_len(m) / m
+
+  g_true <- sample.int(K, n, replace = TRUE)
+  X <- array(rnorm(n * m * p), dim = c(n, m, p))
+  Z <- array(rnorm(n * m * q), dim = c(n, m, q))
+
+  G       <- gamma_seq_merge(t_seq)
+  alpha_t <- outer(sin(2 * pi * t_seq), rep(1, q))
+
+  Y <- matrix(0.0, n, m)
+  for (i in seq_len(n)) {
+    gi <- g_true[i]
+    for (j in seq_len(m)) {
+      Y[i, j] <- sum(X[i, j, ]) * G[gi, j] +
+                 sum(Z[i, j, ] * alpha_t[j, ]) +
+                 rnorm(1, sd = sigma)
+    }
+  }
+
+  ## Per-covariate trajectories: in this DGP every covariate shares the
+  ## same scalar trajectory G[k, t], so Gamma_true[k, t, l] = G[k, t].
+  Gamma_true <- array(0.0, dim = c(K, m, p))
+  for (l in seq_len(p)) Gamma_true[, , l] <- G
+  ## Subject-level beta: broadcast group trajectory to each subject's rows.
+  beta_true <- array(0.0, dim = c(n, m, p))
+  for (i in seq_len(n)) beta_true[i, , ] <- Gamma_true[g_true[i], , ]
+
+  ## Merge indicator: TRUE at t when any pair of group trajectories is
+  ## within eps_frac * range(G). Sequential merging produces a sustained
+  ## TRUE interval starting near tau12 = 0.42.
+  true_merge <- .compute_true_merge(G, eps_frac = 0.05)
+
+  list(Y = Y, X = X, Z = Z, t_seq = t_seq,
+       true_groups = g_true, G = G, alpha_true = alpha_t,
+       K = K,
+       merge_times = c(tau12 = 0.42, tau34 = 0.65, tau_all = 0.85),
+       Gamma_true  = Gamma_true,
+       beta_true   = beta_true,
+       true_merge  = true_merge)
+}
+
+## helper for computing a length-m logical merge-event indicator from a
+## K x m trajectory matrix.
+.compute_true_merge <- function(G, eps_frac = 0.05) {
+  K <- nrow(G); m <- ncol(G)
+  if (K < 2L) return(rep(FALSE, m))
+  rg <- diff(range(G, na.rm = TRUE))
+  if (!is.finite(rg) || rg < 1e-10) return(rep(TRUE, m))
+  eps <- eps_frac * rg
+  pairs <- combn(K, 2, simplify = FALSE)
+  out <- rep(FALSE, m)
+  for (p in pairs)
+    out <- out | (abs(G[p[1], ] - G[p[2], ]) < eps)
+  out
+}
+```
+
+## 7. Missing-data injection
+
+```{r}
+## ── 7. Missing-data injection ───────────────────────────────────────────────
+##     Three mechanisms used in Case2: random_entry, random_exit, random_drop.
+##     trunc_prop is set equal to miss_prop so all three regimes have
+##     comparable expected fraction of missing observations per subject.
+inject_missing <- function(dat,
+                           miss_mech  = c("random_entry", "random_exit",
+                                          "random_drop", "random_both",
+                                          "trunc_start"),
+                           trunc_prop = 0.25,
+                           miss_prop  = 0.20,
+                           seed       = NULL) {
+  miss_mech <- match.arg(miss_mech)
+  if (!is.null(seed)) set.seed(seed)
+
+  n <- nrow(dat$Y); m <- ncol(dat$Y)
+  has_Z <- !is.null(dat$Z)
+  n_trunc       <- max(1L, floor(trunc_prop * m))
+  exit_earliest <- max(1L, floor((1 - trunc_prop) * m))
+
+  for (i in seq_len(n)) {
+    mask_t <- switch(miss_mech,
+      trunc_start  = seq_len(n_trunc),
+      random_entry = {
+        entry_i <- sample.int(n_trunc, size = 1L)
+        if (entry_i <= 1L) integer(0L) else seq_len(entry_i - 1L)
+      },
+      random_drop  = which(runif(m) < miss_prop),
+      random_exit  = {
+        exit_i <- sample.int(m - exit_earliest + 1L, size = 1L) +
+                  exit_earliest - 1L
+        if (exit_i >= m) integer(0L) else seq.int(exit_i + 1L, m)
+      },
+      random_both  = {
+        entry_i <- sample.int(n_trunc, size = 1L)
+        exit_i  <- sample.int(m - exit_earliest + 1L, size = 1L) +
+                   exit_earliest - 1L
+        if (exit_i <= entry_i) exit_i <- min(entry_i + 1L, m)
+        left_mask  <- if (entry_i <= 1L) integer(0L) else seq_len(entry_i - 1L)
+        right_mask <- if (exit_i  >= m)  integer(0L) else seq.int(exit_i + 1L, m)
+        union(left_mask, right_mask)
+      }
+    )
+    if (length(mask_t) == 0L) next
+    dat$Y[i, mask_t]   <- NA_real_
+    dat$X[i, mask_t, ] <- NA_real_
+    if (has_Z) dat$Z[i, mask_t, ] <- NA_real_
+  }
+  dat
+}
+```
+
+## 8. AFEM control config
+
+```{r}
+## ── 8. AFEM control config ──────────────────────────────────────────────────
+AFEM_CFG <- list(
+  df_init = 12L, lambda = 1e-4, lambda_f = 0.60, lambda_z = 1e-4,
+  h = 0.35, fuse_thr = 0.40, min_duration = 3L, rho = 1.0,
+  max_admm = 200L, tol_admm = 1e-5, max_iter = 80L, tol = 1e-5,
+  verbose = FALSE
+)
+```
+
+## 9. Method registry
+
+```{r}
+## ── 9. Method registry ──────────────────────────────────────────────────────
+make_methods <- function(K_, cfg) list(
+  AFEM = function(d) afem_standardize_output(adaptive_fusion_em(
+    Y = d$Y, X = d$X, Z = d$Z, K = K_,
+    df_init = cfg$df_init,   lambda   = cfg$lambda,
+    lambda_f = cfg$lambda_f, lambda_z = cfg$lambda_z,
+    h = cfg$h,               fuse_thr = cfg$fuse_thr,
+    min_duration = cfg$min_duration,
+    rho = cfg$rho,           max_admm = cfg$max_admm,
+    tol_admm = cfg$tol_admm, max_iter = cfg$max_iter,
+    tol = cfg$tol,           verbose  = cfg$verbose)),
+  FlexMix      = function(d) fit_flexmix(d$Y, d$X, d$Z, K = K_, df = 6L, n_start = 3L),
+  FlexTimewise = function(d) fit_flex_timewise(d$Y, d$X, d$Z, K = K_),
+  IndivCoef    = function(d) fit_indiv_spline(d$Y, d$X, d$Z, K = K_, df = 6L, delta = 0.20),
+  RegionCoef   = function(d) fit_regional_spline(d$Y, d$X, d$Z, K = K_, df = 6L),
+  IndivFV      = function(d) fit_indiv_spline_fv(d$Y, d$X, d$Z, K = K_, df = 6L, delta = 0.20),
+  RegionFV     = function(d) fit_regional_spline_fv(d$Y, d$X, d$Z, K = K_, df = 6L),
+  HetRegL1     = function(d) fit_het_reg_l1(d$Y, d$X, d$Z, K = K_, lambda_r = 1e-3),
+  KPilot       = function(d) fit_kernel_pilot(d$Y, d$X, d$Z, K = K_, h = cfg$h)
+)
+```
+
+## 10. Fitter wrapper (timing + safe failure)
+
+```{r}
+## ── 10. Fitter wrapper (timing + safe failure) ──────────────────────────────
+try_fit <- function(fn, d) {
+  t0  <- Sys.time()
+  fit <- tryCatch(fn(d), error = function(e) NULL)
+  cpu <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  ## inject CPU into fit$time_sec so compute_metrics picks it up if missing
+  if (!is.null(fit) && is.null(fit$time_sec)) fit$time_sec <- cpu
+  list(fit = fit, cpu = cpu)
+}
+
+## Coerce empty/NULL/NA-like return values into a single NA_real_.
+## compute_metrics returns NA (logical) for missing scalars; we want numeric.
+.nascalar <- function(x) {
+  if (is.null(x) || length(x) == 0L) return(NA_real_)
+  if (length(x) > 1L) return(NA_real_)
+  as.numeric(x)
+}
+```
+
+## 11. One Monte Carlo replicate at one condition
+
+```{r}
+## ── 11. One Monte Carlo replicate at one condition ──────────────────────────
+run_one_rep <- function(rep_id, n, m, miss_prop, miss_mech, base_seed) {
+  rep_seed   <- base_seed + 1000L * rep_id
+  miss_seed  <- base_seed + 1000L * rep_id + 1L
+
+  dat_full <- simulate_S2(n = n, m = m, seed = rep_seed)
+  dat <- inject_missing(dat_full, miss_mech = miss_mech,
+                        trunc_prop = miss_prop, miss_prop = miss_prop,
+                        seed = miss_seed)
+
+  methods <- make_methods(K_ = K, cfg = AFEM_CFG)
+  rows <- vector("list", length(methods))
+  names(rows) <- names(methods)
+
+  for (nm in names(methods)) {
+    r  <- try_fit(methods[[nm]], dat)
+    mt <- compute_metrics_extended(r$fit, dat_full, is_afem = (nm == "AFEM"))
+
+    rows[[nm]] <- data.frame(
+      rep        = rep_id,
+      n          = n,
+      m          = m,
+      miss_prop  = miss_prop,
+      miss_mech  = miss_mech,
+      method     = nm,
+      ## --- trajectory error (gamma-based) ---
+      T1         = .nascalar(mt$T1),
+      T2         = .nascalar(mt$T2),
+      ## --- subject-level classification ---
+      C1_ARI     = .nascalar(mt$C1),
+      C2_Acc     = .nascalar(mt$C2),
+      C3_NMI     = .nascalar(mt$C3),
+      C4_F1      = .nascalar(mt$C4),
+      ## --- time-averaged classification (per-time then mean) ---
+      Acc_t_mean = .nascalar(mt$Acc_mean),
+      ARI_t_mean = .nascalar(mt$ARI_mean),
+      F1_t_mean  = .nascalar(mt$F1_mean),
+      ## --- merge / K detection (gamma-based, original module) ---
+      M2         = .nascalar(mt$M2),
+      MG1        = .nascalar(mt$MG1),
+      MG2        = .nascalar(mt$MG2),
+      MH1        = .nascalar(mt$MH1),
+      MH2        = .nascalar(mt$MH2),
+      ## --- extended: beta-array trajectory + classification ---
+      RMSE_beta    = .nascalar(mt$RMSE_beta),
+      grp_acc      = .nascalar(mt$grp_acc),
+      beta_acc_km  = .nascalar(mt$beta_acc_km),
+      beta_ari_km  = .nascalar(mt$beta_ari_km),
+      beta_f1_km   = .nascalar(mt$beta_f1_km),
+      beta_acc_hc  = .nascalar(mt$beta_acc_hc),
+      beta_ari_hc  = .nascalar(mt$beta_ari_hc),
+      beta_f1_hc   = .nascalar(mt$beta_f1_hc),
+      ## --- extended: merge detectors with K_hat L1 / L2 ---
+      merge_thr_F1 = .nascalar(mt$merge_thr_F1),
+      merge_thr_L1 = .nascalar(mt$merge_thr_L1),
+      merge_thr_L2 = .nascalar(mt$merge_thr_L2),
+      merge_hc_F1  = .nascalar(mt$merge_hc_F1),
+      merge_hc_L1  = .nascalar(mt$merge_hc_L1),
+      merge_hc_L2  = .nascalar(mt$merge_hc_L2),
+      merge_gap_F1 = .nascalar(mt$merge_gap_F1),
+      merge_gap_L1 = .nascalar(mt$merge_gap_L1),
+      merge_gap_L2 = .nascalar(mt$merge_gap_L2),
+      ## --- alpha and timing ---
+      alpha_err  = .nascalar(mt$alpha_err),
+      CPU        = r$cpu,
+      stringsAsFactors = FALSE
+    )
+  }
+  do.call(rbind, rows)
+}
+```
+
+## 12. Build condition table and run grid sweep
+
+```{r}
+## ── 12. Build condition table and run grid sweep ────────────────────────────
+COND <- expand.grid(n = N_GRID, m = M_GRID,
+                    miss_prop = MISS_PROP_GRID,
+                    miss_mech = MECH_GRID,
+                    stringsAsFactors = FALSE)
+
+cat(sprintf(
+"\n+----------------------------------------------------------+\n
+|  Case2 grid sweep:  K=4 SEQUENTIAL MERGING (S2 oscill.)   |\n
+|  Conditions: %d   |   Reps per condition: %d              |\n
+|  Cores: %d        |   Total fits: %d                      |\n
++----------------------------------------------------------+\n\n",
+nrow(COND), N_REPS, N_CORES, nrow(COND) * N_REPS * 9L))
+
+writeLines(sprintf("Case2 grid sweep started at %s", Sys.time()),
+           con = LOG_FILE)
+
+BASE_SEED  <- 20260424L
+all_rows   <- list()
+t_overall  <- Sys.time()
+
+for (cidx in seq_len(nrow(COND))) {
+  cc <- COND[cidx, ]
+  cat(sprintf("[%d/%d]  n=%-3d  m=%-3d  miss_prop=%.2f  mech=%-12s ... ",
+              cidx, nrow(COND), cc$n, cc$m, cc$miss_prop, cc$miss_mech))
+  cat(file = LOG_FILE, append = TRUE,
+      sprintf("[%s] start cond %d/%d (n=%d, m=%d, p=%.2f, %s)\n",
+              Sys.time(), cidx, nrow(COND), cc$n, cc$m,
+              cc$miss_prop, cc$miss_mech))
+  t0 <- Sys.time()
+
+  rep_seeds <- BASE_SEED + 10000L * cidx
+  if (N_CORES > 1L && .Platform$OS.type != "windows") {
+    rep_list <- parallel::mclapply(seq_len(N_REPS), function(r) {
+      run_one_rep(r, cc$n, cc$m, cc$miss_prop, cc$miss_mech, rep_seeds)
+    }, mc.cores = N_CORES, mc.preschedule = TRUE)
+  } else {
+    rep_list <- lapply(seq_len(N_REPS), function(r) {
+      run_one_rep(r, cc$n, cc$m, cc$miss_prop, cc$miss_mech, rep_seeds)
+    })
+  }
+  cond_df <- do.call(rbind, rep_list)
+  all_rows[[cidx]] <- cond_df
+
+  ## per-condition file: case2_n<n>_m<m>_p<pp>_<mech>.csv
+  cond_file <- sprintf(
+    "case2_n%03d_m%03d_p%02d_%s.csv",
+    cc$n, cc$m, as.integer(round(cc$miss_prop * 100)), cc$miss_mech)
+  write.csv(cond_df,
+            file.path(OUT_DIR, "per_condition", cond_file),
+            row.names = FALSE)
+
+  dt <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  cat(sprintf("done in %.1fs  ->  %s\n", dt, cond_file))
+  cat(file = LOG_FILE, append = TRUE,
+      sprintf("[%s]   done in %.1fs  -> %s\n", Sys.time(), dt, cond_file))
+}
+
+raw <- do.call(rbind, all_rows)
+```
+
+## 13. Aggregate summary across this run (mean and sd across reps)
+
+```{r}
+## ── 13. Aggregate summary across this run (mean and sd across reps) ─────────
+##     The combine_results.R script does the same aggregation across all
+##     per-condition CSVs and is the canonical post-hoc summarizer.
+.METRIC_COLS <- c("T1", "T2",
+                  "C1_ARI", "C2_Acc", "C3_NMI", "C4_F1",
+                  "Acc_t_mean", "ARI_t_mean", "F1_t_mean",
+                  "M2", "MG1", "MG2", "MH1", "MH2",
+                  "RMSE_beta", "grp_acc",
+                  "beta_acc_km", "beta_ari_km", "beta_f1_km",
+                  "beta_acc_hc", "beta_ari_hc", "beta_f1_hc",
+                  "merge_thr_F1", "merge_thr_L1", "merge_thr_L2",
+                  "merge_hc_F1",  "merge_hc_L1",  "merge_hc_L2",
+                  "merge_gap_F1", "merge_gap_L1", "merge_gap_L2",
+                  "alpha_err", "CPU")
+
+split_keys <- with(raw, paste(n, m, miss_prop, miss_mech, method, sep = "|"))
+sp         <- split(raw, split_keys)
+
+summ <- do.call(rbind, lapply(sp, function(df) {
+  out <- df[1, c("n", "m", "miss_prop", "miss_mech", "method")]
+  out$n_rep <- nrow(df)
+  for (col in .METRIC_COLS) {
+    out[[paste0(col, "_mean")]] <- mean(df[[col]], na.rm = TRUE)
+    out[[paste0(col, "_sd")]]   <- sd(  df[[col]], na.rm = TRUE)
+  }
+  out
+}))
+rownames(summ) <- NULL
+
+write.csv(summ, file.path(OUT_DIR, "case2_summary.csv"), row.names = FALSE)
+
+dt_total <- as.numeric(difftime(Sys.time(), t_overall, units = "mins"))
+cat(sprintf("\n[done] Case2 grid sweep finished in %.2f minutes.\n", dt_total))
+cat(sprintf("Per-condition CSVs: %s/per_condition/  (%d files)\n",
+            OUT_DIR, nrow(COND)))
+cat(sprintf("Within-run summary: %s/case2_summary.csv  (%d rows)\n",
+            OUT_DIR, nrow(summ)))
+cat(sprintf("To merge across runs, call: source('combine_results.R')\n"))
+cat(file = LOG_FILE, append = TRUE,
+    sprintf("[%s] FINISHED in %.2f min\n", Sys.time(), dt_total))
+```

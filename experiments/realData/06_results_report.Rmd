@@ -1,0 +1,337 @@
+---
+title: "06 Real data results: CRSP decile long-short backtest"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    self_contained: true
+params:
+  slim_dir: "results/slim"
+  log_dir: "results/logs"
+  old_summary_csv: "results/may2026_factor15_summary_table.csv"
+  old_collected_csv: "results/may2026_collected_summary_pretty.csv"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+suppressPackageStartupMessages({ library(ggplot2) })
+```
+
+Self-contained report for the real data experiment. It reads the per-strategy
+results written by `04_run_strategies.Rmd` (slimmed: the n x T x 16 `beta_arr`
+is dropped, every return series is kept) and recomputes every number in the
+tables below from them. The summary-table formulas are copied verbatim from
+`05_combine_results.Rmd` (`build_summary_table()`), and `sharpe_ann()` is copied
+verbatim from `03_backtest_framework.Rmd`, so this HTML matches
+`results/summary_table.csv`.
+
+## Setting
+
+| Item | Value |
+| --- | --- |
+| Data | CRSP monthly, 1964-01 to 2022-11 (T = 707 months), n = 23,171 firms: `crsp_wide.rds` written by `01_data_load.Rmd` (returns winsorised at 1%/99% per month; 15 characteristics winsorised and rank-standardised to (-0.5, 0.5) per month) |
+| Market value | Raw log market value from `crsp_origin.rds`, matched by permno, for value weights and size segments (the MV slice of `crsp_wide.rds` is rank-standardised, so exp(MV) is not a market value) |
+| Characteristics | 15: ACC, ROA, LogAG, MV, LagRet, LogIssues, DY, LogRet, LogIssues_short, ATO, BM, DP, SP, SD, betamkt |
+| Forecast | For each month t, fit on the causal window [t-120, t-1], predict y_hat = [1, x_t]' beta_hat |
+| Portfolio | Sort on y_hat into 10 deciles; High - Low (H-L), equal-weighted (EW) and value-weighted by exp(MV) (VW) |
+| Evaluation | 1974-01 to 2022-11 (587 months); Sharpe = mean/sd x sqrt(12) of monthly H-L |
+
+```{r helpers}
+## verbatim from 03_backtest_framework.Rmd
+sharpe_ann <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x) < 2 || sd(x) == 0) return(NA_real_)
+  mean(x) / sd(x) * sqrt(12)
+}
+N_DECILES <- 10L
+
+## verbatim from 05_combine_results.Rmd
+build_summary_table <- function(results, n_dec = N_DECILES) {
+  rows <- list()
+  for (lab in names(results)) {
+    r   <- results[[lab]]
+    idx <- r$eval_idx
+
+    pf_eq_top <- r$pf_eq[idx, 1]            # high decile (long leg)
+    pf_eq_bot <- r$pf_eq[idx, n_dec]        # low decile  (short leg)
+    pf_vw_top <- r$pf_vw[idx, 1]
+    pf_vw_bot <- r$pf_vw[idx, n_dec]
+
+    HL_eq <- r$HL_eq
+    HL_vw <- r$HL_vw
+
+    rows[[lab]] <- data.frame(
+      Strategy = lab,
+      EW_Low   = 100 * mean(pf_eq_bot, na.rm = TRUE),
+      EW_High  = 100 * mean(pf_eq_top, na.rm = TRUE),
+      EW_HmL   = 100 * mean(HL_eq,     na.rm = TRUE),
+      EW_Vol   = 100 * sd(HL_eq,       na.rm = TRUE),
+      EW_SR    = sharpe_ann(HL_eq),
+      VW_Low   = 100 * mean(pf_vw_bot, na.rm = TRUE),
+      VW_High  = 100 * mean(pf_vw_top, na.rm = TRUE),
+      VW_HmL   = 100 * mean(HL_vw,     na.rm = TRUE),
+      VW_Vol   = 100 * sd(HL_vw,       na.rm = TRUE),
+      VW_SR    = sharpe_ann(HL_vw),
+      stringsAsFactors = FALSE
+    )
+  }
+  do.call(rbind, rows)
+}
+```
+
+## Methods and settings
+
+```{r methods}
+LABELS <- c(homogeneous = "Homogeneous", seg_spline = "Seg-Spline",
+            seg_spline_merge = "Seg-Spline-Merge", flex_timewise = "FlexTimewise",
+            indiv_spline = "Indiv-Spline", indiv_spline_fv = "Indiv-Spline-FV",
+            afem = "AFEM (original wrapper)", afem2 = "AFEM (300 firms)",
+            afem2_full = "AFEM (all firms)", afem2_full_w120 = "AFEM (all firms, 120m avg)")
+methods_tbl <- data.frame(
+  Strategy = unname(LABELS),
+  Groups = c("none (K = 1)", "10 NYSE size deciles (given)", "10 size deciles, adaptively merged",
+             "FlexMix K = 2 each month, Hungarian-aligned", "K-means on firm spline coefficients, K = 2",
+             "K-means on firm fitted-value paths, K = 2", "AFEM, K = 3, group-specific intercepts (est_afem)",
+             "AFEM, K = 3, common intercept (est_afem2)", "as AFEM (300 firms)", "as AFEM (all firms)"),
+  Settings = c("pooled OLS each month, causal rolling mean",
+               "OLS per segment, smoothing spline (GCV), SPLINE_MIN_OBS = 24, K_AVG = 12",
+               "as Seg-Spline + TAU_REL = 0.30, MERGE_ITER = 3",
+               "FLEX_MINPRIOR = 0.05, ITER_MAX = 200, NREP = 1, spline (GCV), K_AVG = 12",
+               "B-spline df = 6, cubic, ridge lambda = 0.1, KM_NSTART = 20, K_AVG = 12",
+               "as Indiv-Spline, FV_TYPE = representative",
+               "fit on 300 sampled firms with >= 60 obs, refit every 12 months, assign by last-12-month residuals; df_init = 8, lambda_f = 0.3, fuse_thr = 0.1, h = 1, delta_w = 3, max_iter = 15",
+               "as above, but characteristics z-scored in the window, intercept = homogeneous part z_t' alpha_t (Z = 1), assignment residuals demeaned within month; fitted on 300 sampled firms",
+               "as AFEM (300 firms), fitted on every firm with >= 60 months (about 4,000), adaptive_fusion_em_fast()",
+               "as AFEM (all firms), forecast = group trajectory averaged over the whole 120-month window (K_AVG = 120); sensitivity added after seeing the all-firm result"),
+  `Simulation counterpart` = c("-", "-", "-", "MoR ST (fit_flex_timewise)", "IC+Clust. (fit_indiv_spline)",
+                               "IV+Clust. (fit_indiv_spline_fv)", "AFEM", "AFEM", "AFEM", "AFEM"),
+  check.names = FALSE)
+knitr::kable(methods_tbl)
+```
+
+## Main table
+
+```{r load}
+files <- file.path(params$slim_dir, paste0(names(LABELS), ".rds"))
+have  <- file.exists(files)
+results <- lapply(files[have], readRDS)
+names(results) <- unname(LABELS[have])
+if (any(!have)) cat("Missing strategies:", paste(LABELS[!have], collapse = ", "), "\n")
+tab <- build_summary_table(results)
+```
+
+All entries in %, monthly, except SR (annualised). Low / High = mean return of
+the bottom / top predicted decile; H-L = High - Low; Vol = sd of H-L.
+
+```{r main-table}
+fmt <- tab; fmt[-1] <- lapply(fmt[-1], function(x) sprintf("%.2f", x))
+knitr::kable(fmt, row.names = FALSE,
+             col.names = c("Strategy", rep(c("Low", "High", "H-L", "Vol", "SR"), 2))) |>
+  kableExtra::add_header_above(c(" " = 1, "Equal-weighted" = 5, "Value-weighted" = 5)) |>
+  kableExtra::kable_styling(full_width = FALSE)
+write.csv(tab, "results/summary_table.csv", row.names = FALSE)
+
+## verbatim from 05_combine_results.Rmd: LaTeX version of the same table
+write_latex_table <- function(tab, file = SUMMARY_TEX) {
+  fmt <- function(x, d = 2) formatC(x, format = "f", digits = d)
+  body <- vapply(seq_len(nrow(tab)), function(i) {
+    paste(tab$Strategy[i],
+          fmt(tab$EW_Low[i]),  fmt(tab$EW_High[i]), fmt(tab$EW_HmL[i]),
+          fmt(tab$EW_Vol[i]),  fmt(tab$EW_SR[i]),
+          fmt(tab$VW_Low[i]),  fmt(tab$VW_High[i]), fmt(tab$VW_HmL[i]),
+          fmt(tab$VW_Vol[i]),  fmt(tab$VW_SR[i]),
+          sep = " & ")
+  }, character(1L))
+  tex <- c(
+    "\\begin{table}[ht!]",
+    "\\centering",
+    "\\begin{tabular}{lccccc|ccccc}",
+    "\\toprule",
+    "& \\multicolumn{5}{c|}{Equal-Weighted} & \\multicolumn{5}{c}{Value-Weighted} \\\\",
+    "\\cmidrule(lr){2-6} \\cmidrule(lr){7-11}",
+    "Strategy & Low & High & H-L & Vol & SR & Low & High & H-L & Vol & SR \\\\",
+    "\\midrule",
+    paste0(body, " \\\\"),
+    "\\bottomrule",
+    "\\end{tabular}",
+    "\\caption{Decile-portfolio performance by beta-estimation strategy.}",
+    "\\end{table}"
+  )
+  writeLines(tex, file)
+}
+write_latex_table(tab, "results/summary_table.tex")
+```
+
+Months with no forecast (estimator returned `NULL` or failed) are dropped from
+the means through `na.rm = TRUE`:
+
+```{r coverage}
+cov <- data.frame(Strategy = names(results),
+  `EW months` = sapply(results, function(r) sum(is.finite(r$HL_eq))),
+  `VW months` = sapply(results, function(r) sum(is.finite(r$HL_vw))),
+  check.names = FALSE)
+knitr::kable(cov, row.names = FALSE)
+```
+
+## Same forecasts evaluated on raw CRSP returns
+
+`crsp_wide.rds` winsorises returns at 1%/99% each month, and `backtest()` uses
+the same `Y` to form portfolio returns, so the table above is computed on
+winsorised returns. Below, the decile portfolios of exactly the same forecasts
+are formed on raw (unwinsorised) CRSP returns from `crsp_origin.rds` (computed
+by `slim2.R` with `portfolio()` from 03).
+
+```{r raw-table}
+raw_res <- lapply(results, function(r) c(r[c("eval_idx")], list(
+  pf_eq = r$raw$pf_eq, pf_vw = r$raw$pf_vw, HL_eq = r$raw$HL_eq, HL_vw = r$raw$HL_vw)))
+tab_raw <- build_summary_table(raw_res)
+fmt <- tab_raw; fmt[-1] <- lapply(fmt[-1], function(x) sprintf("%.2f", x))
+knitr::kable(fmt, row.names = FALSE,
+             col.names = c("Strategy", rep(c("Low", "High", "H-L", "Vol", "SR"), 2))) |>
+  kableExtra::add_header_above(c(" " = 1, "Equal-weighted" = 5, "Value-weighted" = 5)) |>
+  kableExtra::kable_styling(full_width = FALSE)
+write.csv(tab_raw, "results/summary_table_raw_returns.csv", row.names = FALSE)
+```
+
+## Run time
+
+```{r runtime}
+rt <- sapply(names(LABELS)[have], function(s) {
+  f <- file.path(params$log_dir, paste0(s, ".log"))
+  if (!file.exists(f)) return(NA_real_)
+  m <- regmatches(readLines(f, warn = FALSE), regexpr("done in [0-9.]+s", readLines(f, warn = FALSE)))
+  if (length(m)) as.numeric(gsub("[^0-9.]", "", m[length(m)])) else NA_real_
+})
+knitr::kable(data.frame(Strategy = unname(LABELS[have]),
+                        `Minutes (587 windows)` = round(rt / 60, 1), check.names = FALSE),
+             row.names = FALSE)
+```
+
+## Sub-periods (H-L Sharpe)
+
+```{r subperiods}
+dates <- as.Date(paste0(results[[1]]$window_records$date, "-01"))
+per <- cut(as.integer(format(dates, "%Y")), c(1973, 1989, 2005, 2022),
+           labels = c("1974-1989", "1990-2005", "2006-2022"))
+sp <- do.call(rbind, lapply(names(results), function(lab) {
+  r <- results[[lab]]
+  c(Strategy = lab,
+    setNames(sprintf("%.2f", tapply(r$HL_eq, per, sharpe_ann)), paste("EW", levels(per))),
+    setNames(sprintf("%.2f", tapply(r$HL_vw, per, sharpe_ann)), paste("VW", levels(per))))
+}))
+knitr::kable(sp, row.names = FALSE)
+```
+
+## Cumulative log returns of the H-L portfolio
+
+```{r cum, fig.width = 11, fig.height = 5}
+cumlog <- function(x) cumsum(log(1 + ifelse(is.na(x), 0, x)))
+df <- do.call(rbind, lapply(names(results), function(lab) {
+  r <- results[[lab]]
+  rbind(data.frame(date = dates, cum = cumlog(r$HL_eq), Strategy = lab, w = "Equal-weighted"),
+        data.frame(date = dates, cum = cumlog(r$HL_vw), Strategy = lab, w = "Value-weighted"))
+}))
+df$Strategy <- factor(df$Strategy, levels = names(results))
+ggplot(df, aes(date, cum, colour = Strategy)) + geom_line(linewidth = 0.6) +
+  facet_wrap(~w) + labs(x = NULL, y = "Cumulative log H-L return") +
+  theme_bw(base_size = 11) + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+## Rolling 12-month Sharpe (EW)
+
+```{r roll, fig.width = 11, fig.height = 4}
+dr <- do.call(rbind, lapply(names(results), function(lab)
+  data.frame(date = dates, sr = results[[lab]]$window_records$sharpe_roll_eq, Strategy = lab)))
+dr$Strategy <- factor(dr$Strategy, levels = names(results))
+ggplot(dr, aes(date, sr, colour = Strategy)) + geom_line(linewidth = 0.4, alpha = 0.8) +
+  geom_hline(yintercept = 0, linewidth = 0.3) + labs(x = NULL, y = "Rolling 12-month Sharpe") +
+  theme_bw(base_size = 11) + theme(legend.position = "bottom")
+```
+
+## AFEM (all firms): group structure over time
+
+Number of non-empty groups and the share of firms in each group, by month.
+Groups are AFEM's fitted groups (K = 3 initial); a group with no firms means the
+residual-based assignment put every firm elsewhere.
+
+```{r afem-groups, fig.width = 11, fig.height = 4}
+A <- results[["AFEM (all firms)"]]
+if (!is.null(A) && !is.null(A$seg_mat)) {
+  sm <- A$seg_mat[, A$eval_idx, drop = FALSE]
+  sh <- do.call(rbind, lapply(sort(unique(as.vector(sm[!is.na(sm)]))), function(k)
+    data.frame(date = dates, share = colMeans(sm == k, na.rm = TRUE), group = factor(k))))
+  print(ggplot(sh, aes(date, share, fill = group)) + geom_area() +
+          labs(x = NULL, y = "Share of firms") + theme_bw(base_size = 11))
+  cat("Months by number of non-empty groups:\n")
+  print(table(apply(sm, 2, function(z) length(unique(z[!is.na(z)])))))
+}
+```
+
+
+Number of distinct group coefficient vectors in use each month (groups that
+AFEM fused into one count once), and the spread across groups of each slope
+(max - min, in % per month per unit of the rank-standardised characteristic),
+averaged over the evaluation period.
+
+```{r afem-coefs}
+if (!is.null(A) && !is.null(A$beta_groups)) {
+  bg <- A$beta_groups
+  print(table(`distinct groups` = sapply(bg, nrow)))
+  spr <- t(sapply(bg, function(b) if (nrow(b) > 1) apply(b, 2, function(z) diff(range(z))) else rep(0, ncol(b))))
+  colnames(spr) <- c("Intercept", LETTERS[seq_len(ncol(spr) - 1)])
+  chars <- c("ACC","ROA","LogAG","MV","LagRet","LogIssues","DY","LogRet","LogIssues_short","ATO","BM","DP","SP","SD","betamkt")
+  colnames(spr)[-1] <- chars
+  knitr::kable(t(round(100 * colMeans(spr), 3)), caption = "Mean spread across groups")
+}
+```
+
+### Assignment vs. slopes
+
+Same AFEM fits, evaluated two ways: "assigned" is the strategy above (each firm
+gets its group's coefficients); "pooled" gives every firm the firm-average of
+the group coefficients, i.e. no group assignment (`diag_afem2.R`).
+
+```{r afem-pooled}
+for (nm in c("afem2", "afem2_full")) {
+  f <- sprintf("results/%s_pooled_diag.rds", nm)
+  if (file.exists(f)) print(knitr::kable(round(readRDS(f), 3),
+    caption = sprintf("%s: H-L Sharpe (winsorised returns)", LABELS[[nm]])))
+}
+```
+
+For comparison, Homogeneous (pooled OLS on all firms, averaged over the
+120-month window) has EW / VW Sharpe 1.32 / 0.75 on the same returns.
+
+## Earlier run on crsp_origin.rds
+
+The first run (2026-12-10, `results_crsp_origin/`) used `crsp_origin.rds`, whose
+characteristics are on their raw scales (sd of ACC about 1000, of ATO about
+0.003). That is harmless for OLS-based methods but not for AFEM, whose ridge,
+fusion penalty and fusion thresholds are absolute; AFEM's Sharpe there was
+-0.11 (EW). This run replaces it.
+
+```{r old-run}
+f0 <- "results_crsp_origin/summary_table.csv"
+if (file.exists(f0)) {
+  old <- read.csv(f0); old[-1] <- lapply(old[-1], function(x) sprintf("%.2f", x))
+  knitr::kable(old[, c("Strategy", "EW_SR", "VW_SR")], row.names = FALSE)
+}
+```
+
+## Notes
+
+- Changes to `04_run_strategies.Rmd`: (1) Seg-Spline-Merge used `dates = w$dates`
+  (undefined `w`), now `dates = dates`; (2) new parameter `mv_rds` and helper
+  `.mv_for()` for the market value; (3) new strategy `afem2` (`est_afem2()` in
+  DMOEtools `R/realdata_AFEM.R`). `03_backtest_framework.Rmd` is unchanged.
+- AFEM on all firms uses `DMOE::adaptive_fusion_em_fast()` (`DMOE/R/AFEM_fast.R`):
+  the same algorithm with the per-unit loops vectorised. On a real 300-firm
+  CRSP window (15 EM iterations, knots added) it matches
+  `adaptive_fusion_em()` to 1e-13 with identical group assignments, in 83 s
+  instead of 724 s (`fast_equivalence_check.R`).
+- Each strategy ran as its own process with `run_one.R`, which evaluates the
+  configuration chunk and one strategy chunk of 04, and wraps each `est_*()` so
+  that `gc()` runs first (memory only; no effect on values or the RNG).
+- FlexTimewise, Indiv-Spline and Indiv-Spline-FV use random starts without a
+  fixed seed, so rerunning them gives slightly different numbers.
+- The data files were not modified.

@@ -1,0 +1,6 @@
+"method","origin","strategy","months","mean_HL_EW","sd_HL_EW","sharpe_EW","mean_HL_VW","sd_HL_VW","sharpe_VW","WIDTH"
+"AFEM","seg_spline_merge","seg_spline_merge",587,2.1862,4.2771,1.7706,0.843,6.0128,0.4856,120
+"Homogeneous","homogeneous","homogeneous",587,1.9542,5.7735,1.1725,0.6945,6.3104,0.3812,120
+"PMoR","flex_timewise","flex_timewise",587,1.3869,6.5181,0.7371,0.028,5.3289,0.0182,120
+"TVTr_CL","indiv_spline_fv","indiv_spline_fv",587,0.9027,4.9968,0.6258,0.2243,3.5906,0.2164,120
+"TVC_CL","indiv_spline",NA,587,0.7871,4.7205,0.5776,0.0848,3.4204,0.0859,120
